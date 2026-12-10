@@ -615,6 +615,132 @@ def prop_detail(r: dict, log_row: dict | None, recent, resid, gaps: list[dict]) 
             st.caption(f"Other book: {r['other_books']}.")
 
 
+@st.cache_data(ttl=600)
+def load_ledger() -> pl.DataFrame | None:
+    from src.predict import ledger
+    return ledger.load()
+
+
+def money(v: float) -> str:
+    return f"{'+' if v >= 0 else '−'}${abs(v):,.0f}"
+
+
+def strong_banner(led: pl.DataFrame | None) -> None:
+    """One line with the Strong picks' record to date, above the filters."""
+    from src.predict import ledger
+    if led is None or led.filter(pl.col("tier") == "Strong").is_empty():
+        st.caption("**Strong picks record:** nothing graded yet. `make score` grades each week's picks after the "
+                   "games and keeps a running tally (see Track record at the bottom of this tab).")
+        return
+    t = ledger.running(led, "Strong").row(-1, named=True)
+    st.markdown(
+        f"**Strong picks to date:** {t['cum_wins']}-{t['cum_losses']}-{t['cum_pushes']} · "
+        f"{money(t['cum_profit'])} on ${t['cum_staked']:,.0f} staked (ROI {t['cum_roi']:+.1%}) · "
+        f"model expected {money(t['cum_expected'])}. Details in Track record below.")
+
+
+def track_record(led: pl.DataFrame | None) -> None:
+    from src.predict import ledger
+    from src.predict.lines import TIER_ORDER
+    st.subheader("Track record")
+    if led is None or led.is_empty():
+        st.info("No picks graded yet. After the games, `make score` grades the week's picks ($100 each at the price "
+                "shown) and adds them to a permanent record. A recorded week never changes, even if the tier "
+                "cut-offs do, so this is the honest long-run test.")
+        return
+    run = ledger.running(led, "Strong")
+    if run.height:
+        t = run.row(-1, named=True)
+        k = st.columns(5)
+        k[0].metric("Strong record", f"{t['cum_wins']}-{t['cum_losses']}-{t['cum_pushes']}", help="Wins-losses-pushes")
+        decided = t["cum_wins"] + t["cum_losses"]
+        k[1].metric("Win rate", f"{t['cum_wins'] / decided:.1%}" if decided else "—",
+                    help="Pushes left out. About 52.4% breaks even at −110.")
+        k[2].metric("Profit", money(t["cum_profit"]), help="$100 on every Strong pick at the price shown")
+        k[3].metric("ROI", f"{t['cum_roi']:+.1%}", help="Profit ÷ amount staked")
+        k[4].metric("Model expected", money(t["cum_expected"]),
+                    help="Sum of each pick's value per $100 when it was made. Actual profit far below this means "
+                         "the model's chances are too confident.")
+        if run.height >= 1:
+            labels = [f"{s} wk{w}" for s, w in run.select("season", "week").iter_rows()]
+            fig = go.Figure()
+            fig.add_trace(go.Scatter(x=labels, y=run["cum_profit"], mode="lines+markers", name="Actual profit",
+                                     line=dict(color=SERIES[0]),
+                                     hovertemplate="%{x}: %{y:+$,.0f}<extra>Actual</extra>"))
+            fig.add_trace(go.Scatter(x=labels, y=run["cum_expected"], mode="lines+markers", name="Model expected",
+                                     line=dict(color=SERIES[1], dash="dot"),
+                                     hovertemplate="%{x}: %{y:+$,.0f}<extra>Expected</extra>"))
+            fig.add_hline(y=0, line=dict(color=NEUTRAL, width=1))
+            fig.update_layout(title="Strong picks: running profit at $100 a pick", yaxis_title="Profit ($)",
+                              yaxis_tickprefix="$", legend=dict(orientation="h", y=-0.2))
+            st.plotly_chart(style(fig, 340), width="stretch")
+    else:
+        st.caption("No Strong picks graded yet.")
+
+    tiers = ledger.tally(led).with_columns(
+        pl.col("tier").replace_strict({t: i for i, t in enumerate(TIER_ORDER)}, default=99).alias("_o")
+    ).sort("_o").drop("_o")
+    st.markdown("**Every tier, all graded weeks** (if Strong and Lean don't beat Pass over time, the edges aren't real)")
+    st.dataframe(pl.DataFrame([{
+        "Tier": r["tier"], "Picks": r["picks"], "W-L-Push": f"{r['wins']}-{r['losses']}-{r['pushes']}",
+        "Win rate": f"{r['win_rate']:.1%}" if r["win_rate"] is not None else "—",
+        "Staked": f"${r['staked']:,.0f}", "Profit": money(r["profit"]), "ROI": f"{r['roi']:+.1%}",
+        "Model expected": money(r["expected_profit"])} for r in tiers.iter_rows(named=True)]).to_pandas(),
+        hide_index=True, width="stretch")
+    with st.expander("Every graded Strong pick"):
+        s = led.filter(pl.col("tier") == "Strong").sort(["season", "week", "profit"], descending=[True, True, True])
+        st.dataframe(pl.DataFrame([{
+            "Week": f"{r['season']} wk{r['week']}", "Player": r["player_name"],
+            "Pick": f"{r['side']} {r['line']:g} {STAT_SHORT.get(r['stat'], r['stat'])}",
+            "Price": f"{r['book']} {_price(r['price'])}",
+            "Result": f"{r['actual']:g}" if r["actual"] is not None else "—",
+            "Outcome": "Push" if r["won"] is None else "Won" if r["won"] else "Lost",
+            "Profit": money(r["profit"]), "Expected": money(r["ev"])} for r in s.iter_rows(named=True)],
+            schema=["Week", "Player", "Pick", "Price", "Result", "Outcome", "Profit", "Expected"]).to_pandas(),
+            hide_index=True, width="stretch")
+
+
+def regression_chart(p: pl.DataFrame, stat_choice: str) -> None:
+    """Model projection vs the book's line for one stat, with a least-squares fit."""
+    import numpy as np
+    st.subheader("Model projection vs sportsbook line")
+    stats = [s for s in STAT_LABELS if s in set(p["stat"])]
+    if not stats:
+        return
+    if stat_choice in stats:
+        s = stat_choice
+    else:
+        default = "receiving_yards" if "receiving_yards" in stats else stats[0]
+        s = st.columns(3)[0].selectbox("Stat", stats, index=stats.index(default),
+                                       format_func=lambda x: STAT_LABELS.get(x, x), key="ln_reg_stat")
+    d = p.filter(pl.col("stat") == s)
+    if d.height < 3:
+        st.caption("Too few props for a fit with these filters.")
+        return
+    x, y = d["line"].to_numpy(), d["model_proj"].to_numpy()
+    slope, intercept = np.polyfit(x, y, 1)
+    r2 = float(np.corrcoef(x, y)[0, 1] ** 2) if np.std(x) > 0 and np.std(y) > 0 else float("nan")
+    fig = px.scatter(d.to_pandas(), x="line", y="model_proj", color="fantasy_pos", hover_name="player_name",
+                     hover_data={"book": True, "side": True, "tier": True, "fantasy_pos": False},
+                     color_discrete_map=POS_COLORS, category_orders={"fantasy_pos": POSITIONS},
+                     labels={"line": "Sportsbook line", "model_proj": "Model projection", "fantasy_pos": "Position",
+                             "side": "Pick", "tier": "Tier"})
+    fig = style(fig, 440)
+    hi = float(max(x.max(), y.max())) * 1.05
+    xs = np.array([0, hi])
+    fig.add_trace(go.Scatter(x=xs, y=intercept + slope * xs, mode="lines", name="Fit",
+                             line=dict(color="#1b1b1b", width=2), hoverinfo="skip"))
+    fig.add_trace(go.Scatter(x=xs, y=xs, mode="lines", name="Model = line",
+                             line=dict(color=NEUTRAL, width=1, dash="dot"), hoverinfo="skip"))
+    fig.update_layout(title=f"{STAT_LABELS.get(s, s)}: model = {intercept:.1f} + {slope:.2f} × line "
+                            f"(R² {r2:.2f}, {d.height} props)")
+    st.plotly_chart(fig, width="stretch")
+    st.caption("Each dot is one prop (the line shown in the table). Black line: least-squares fit of the model's "
+               "projection on the line. Dotted: where the model would equal the line. A slope below 1 means the model "
+               "is more conservative than the books on big lines (and more generous on small ones); points far from "
+               "the fit are where the two disagree most. R² is how much of the model's projections the lines explain.")
+
+
 def tab_lines() -> None:
     from src.predict.lines import LEAN_EDGE, STRONG_EDGE, picks
     stems = week_logs()
@@ -639,6 +765,8 @@ def tab_lines() -> None:
         f"(Lean) or {STRONG_EDGE * 100:.0f} pts (Strong) and the price still pays. **Amber rows** are role "
         f"disagreements to check against the news. Click a row to see where its edge comes from.")
 
+    led = load_ledger()
+    strong_banner(led)
     with st.expander("How the edge is calculated"):
         st.markdown(
             "1. **Book chance.** Each prop has an over and an under price. Converting both to probabilities gives "
@@ -703,6 +831,8 @@ def tab_lines() -> None:
 
     if p.is_empty():
         st.info("No props match these filters.")
+        st.divider()
+        track_record(led)
         return
     if player == "All players":
         pick_cards(p)
@@ -722,6 +852,10 @@ def tab_lines() -> None:
     st.divider()
     gaps = allp.filter((pl.col("player_id") == r["player_id"]) & pl.col("role_gap")).to_dicts()
     prop_detail(r, lr.row(0, named=True) if lr.height else None, recent, load_report("residuals_half_ppr"), gaps)
+    st.divider()
+    regression_chart(p, stat)
+    st.divider()
+    track_record(led)
 
 
 # ---------------------------------------------------------------- 4. Model evaluation

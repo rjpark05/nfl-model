@@ -247,3 +247,33 @@ def test_score_picks_won_push_and_profit():
     g = score_picks(pk, actual).sort("player_id")
     assert g["won"].to_list() == [True, False, None]
     assert g["profit"].to_list() == [120.0, -100.0, 0.0]
+
+
+# --- pick ledger ----------------------------------------------------------------------------------
+def _graded(tier_won_profit_ev):
+    return pl.DataFrame([dict(player_id=f"P{i}", player_name=f"P{i}", fantasy_pos="WR", team="NYJ", opponent="DEN",
+                              stat="receptions", side="Over", line=4.5, book="FanDuel", price=-110, model_proj=5.0,
+                              model_p=0.6, book_p=0.5, edge=0.1, ev=ev, tier=t, commence_time=None, actual=5.0,
+                              won=w, profit=pr) for i, (t, w, pr, ev) in enumerate(tier_won_profit_ev)])
+
+
+def test_ledger_freezes_weeks_and_tallies(tmp_path):
+    from src.predict import ledger
+    path = tmp_path / "ledger.parquet"
+    wk1 = _graded([("Strong", True, 90.91, 20.0), ("Strong", False, -100.0, 25.0), ("Pass", None, 0.0, 1.0)])
+    led, rec = ledger.record_week(wk1, 2026, 14, "abc", path=path)
+    assert rec and led.height == 3
+    # recording the same week again (e.g. new thresholds) leaves it as it was
+    led, rec = ledger.record_week(_graded([("Strong", False, -100.0, 5.0)]), 2026, 14, "def", path=path)
+    assert not rec and led.height == 3 and set(led["code_version"]) == {"abc"}
+    led, _ = ledger.record_week(_graded([("Strong", True, 120.0, 30.0)]), 2026, 15, "abc", path=path)
+    run = ledger.running(led, "Strong")
+    assert run["picks"].to_list() == [2, 1]
+    last = run.row(-1, named=True)
+    assert (last["cum_wins"], last["cum_losses"], last["cum_pushes"]) == (2, 1, 0)
+    assert abs(last["cum_profit"] - 110.91) < 1e-9 and last["cum_expected"] == 75.0 and last["cum_staked"] == 300.0
+    t = dict(zip(*ledger.tally(led).select("tier", "pushes")))
+    assert t == {"Strong": 0, "Pass": 1}
+    # force replaces the week
+    led, rec = ledger.record_week(_graded([("Lean", True, 90.0, 9.0)]), 2026, 14, "xyz", force=True, path=path)
+    assert rec and led.filter(pl.col("week") == 14).height == 1

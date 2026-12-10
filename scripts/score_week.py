@@ -5,7 +5,9 @@
 Writes predictions/scored/<season>_wk<WW>.parquet and refreshes reports/live_scores.md, which
 summarizes every scored week so far, including how the context model's rankings compare with the
 FantasyPros expert consensus. If sportsbook props were archived for the week (make lines), it also
-grades the lines against the model (data/processed/lines_scored/, summary in reports/live_props.md).
+grades the lines against the model (data/processed/lines_scored/, summary in reports/live_props.md)
+and adds the week's picks to the permanent pick ledger (src/predict/ledger.py) with a running tally
+of the Strong picks. --rerecord-picks replaces a week already in the ledger.
 """
 import argparse
 
@@ -24,6 +26,8 @@ def main() -> None:
     p.add_argument("--season", type=int)
     p.add_argument("--week", type=int, help="default: last week")
     p.add_argument("--no-update", action="store_true")
+    p.add_argument("--rerecord-picks", action="store_true",
+                   help="replace this week's picks in the ledger (recorded weeks are otherwise frozen)")
     a = p.parse_args()
     season = a.season or current_season()
     week = a.week or int(nfl.get_current_week()) - 1
@@ -36,7 +40,7 @@ def main() -> None:
     r = score_week(season, week)
     pl.Config.set_tbl_hide_dataframe_shape(True)
     print(f"{season} week {week}", summarize(r["position_week"]).sort("mae"), r["dnp"].sort("model"), sep="\n\n")
-    score_props(season, week, r["rows"])
+    score_props(season, week, r["rows"], rerecord=a.rerecord_picks)
 
     # Cumulative report over every scored week
     files = sorted((PREDICTIONS / "scored").glob("*.parquet"))
@@ -71,7 +75,7 @@ def ecr_section(rows: pl.DataFrame) -> str:
             f"{md_table(summarize(pw).select('model', 'position_weeks', 'spearman', 'top_n_hit'))}\n")
 
 
-def score_props(season: int, week: int, rows: pl.DataFrame) -> None:
+def score_props(season: int, week: int, rows: pl.DataFrame, rerecord: bool = False) -> None:
     """Grade archived sportsbook props and the model's projections of the same stats."""
     from src.ingest.odds import load_props
     from src.predict.lines import TIER_ORDER, compare, picks, score_lines, score_picks
@@ -91,19 +95,17 @@ def score_props(season: int, week: int, rows: pl.DataFrame) -> None:
     d.mkdir(parents=True, exist_ok=True)
     graded.write_parquet(d / f"{season}_wk{week:02d}.parquet")
     allg = pl.concat([pl.read_parquet(f) for f in sorted(d.glob("*.parquet"))], how="diagonal_relaxed")
-    # the dashboard's picks (one per player and stat, best book, tiered), graded at their prices
-    dp = PROCESSED / "picks_scored"
-    dp.mkdir(parents=True, exist_ok=True)
-    score_picks(picks(cmp), actual).with_columns(pl.lit(season).alias("season"), pl.lit(week).alias("week")) \
-        .write_parquet(dp / f"{season}_wk{week:02d}.parquet")
-    allp = pl.concat([pl.read_parquet(f) for f in sorted(dp.glob("*.parquet"))], how="diagonal_relaxed")
-    tiers = (allp.group_by("tier").agg(
-        pl.len().alias("picks"), pl.col("won").sum().alias("won"),
-        pl.col("won").mean().round(3).alias("win_rate"),
-        pl.col("profit").sum().round(0).alias("profit_per_100_staked_each"),
-        (pl.col("profit").mean()).round(1).alias("avg_profit_per_100"),
-    ).with_columns(pl.col("tier").replace_strict({t: i for i, t in enumerate(TIER_ORDER)}).alias("_o"))
+    # the dashboard's picks (one per player and stat, best book, tiered), graded at their prices and
+    # added to the permanent ledger; a week already recorded stays as it was
+    from src.predict import ledger
+    from src.predict.weekly import code_version
+    led, recorded = ledger.record_week(score_picks(picks(cmp), actual), season, week, code_version(), force=rerecord)
+    if not recorded:
+        print(f"picks for {season} wk{week} were already in the ledger; left as recorded (--rerecord-picks to replace)")
+    tiers = (ledger.tally(led).with_columns(
+        pl.col("tier").replace_strict({t: i for i, t in enumerate(TIER_ORDER)}, default=99).alias("_o"))
         .sort("_o").drop("_o"))
+    run = ledger.running(led, "Strong")
 
     def summary(df, by):
         return df.group_by(by).agg(
@@ -118,12 +120,38 @@ def score_props(season: int, week: int, rows: pl.DataFrame) -> None:
         "Lines are the last DraftKings / FanDuel pull before each game. `book_line_mae` treats the line as a "
         "projection. `model_lean_hit_rate` is how often the actual result landed on the side of the line the model "
         "leaned to (50% is a coin flip; about 52.4% breaks even at -110). Pushes are excluded.\n\n"
-        "## Dashboard picks by tier\n\nOne pick per player and stat (the side the model favors, at the better "
-        "book), graded at its price, $100 each. If Strong and Lean don't beat Pass over a few weeks, the edges "
-        "aren't real. Pushes count as no result.\n\n"
-        f"{md_table(tiers)}\n\n"
+        f"{strong_section(run)}"
+        "## All picks by tier\n\nOne pick per player and stat (the side the model favors, at the better book), "
+        "$100 each at the price shown. `expected_profit` is what the model's chances said the picks would make; "
+        "`profit` is what they made. If Strong and Lean don't beat Pass over a few weeks, the edges aren't real. "
+        "Pushes return the stake.\n\n"
+        f"{md_table(fmt_money(tiers))}\n\n"
         f"## By stat\n\n{md_table(summary(allg, ['stat']))}\n\n## By book\n\n{md_table(summary(allg, ['book']))}\n")
     print("props graded:", graded.height)
+    if run.height:
+        t = run.row(-1, named=True)
+        print(f"Strong picks to date: {t['cum_wins']}-{t['cum_losses']}-{t['cum_pushes']}, "
+              f"{t['cum_profit']:+,.0f} on {t['cum_staked']:,.0f} staked (ROI {t['cum_roi']:+.1%}), "
+              f"model expected {t['cum_expected']:+,.0f}")
+
+
+def fmt_money(df: pl.DataFrame) -> pl.DataFrame:
+    return df.with_columns(
+        *(pl.col(c).round(0) for c in ("staked", "profit", "expected_profit") if c in df.columns),
+        *(pl.col(c).round(3) for c in ("win_rate", "roi", "expected_roi") if c in df.columns))
+
+
+def strong_section(run: pl.DataFrame) -> str:
+    if run.is_empty():
+        return ""
+    t = run.row(-1, named=True)
+    cols = ["season", "week", "picks", "wins", "losses", "pushes", "profit", "expected_profit", "cum_profit",
+            "cum_expected", "cum_roi"]
+    return ("## Strong picks: running tally\n\n"
+            f"**{t['cum_wins']}-{t['cum_losses']}-{t['cum_pushes']}** (W-L-push), "
+            f"**{t['cum_profit']:+,.0f}** on {t['cum_staked']:,.0f} staked at $100 a pick "
+            f"(ROI {t['cum_roi']:+.1%}). The model expected {t['cum_expected']:+,.0f}.\n\n"
+            f"{md_table(run.select(cols).with_columns(pl.col(c).round(0) for c in cols[6:10]).with_columns(pl.col('cum_roi').round(3)))}\n\n")
 
 
 if __name__ == "__main__":

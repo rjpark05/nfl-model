@@ -143,9 +143,17 @@ Click a row to see where its edge comes from: the book's no-vig chance, the mode
 misses, the line drawn against the model's range of outcomes and the player's last 5 games, and the
 context behind the projection. Before comparing, the model's average lean on each stat across the slate is
 taken out (it leans under on most stats against the books; a lean that uniform is an offset, not hundreds
-of separate edges). The cut-offs are judgment calls set on the first week of lines, not fitted; `make score`
-grades every pick after the games, and that record is how to tell whether the edges are real. Research,
-not betting advice.
+of separate edges). The cut-offs are judgment calls set on the first week of lines, not fitted. Research, not betting advice.
+
+Below the picks, a scatter of model projection against the book's line for one stat, with a least-squares
+fit (slope, intercept, R²), shows where the model and the books agree and where they part ways.
+
+**Track record.** `make score` grades the week's picks ($100 each at the price shown) and adds them to a
+permanent record, `data/processed/pick_ledger.parquet` (local, not committed). A recorded week never
+changes, even if the tier cut-offs or the model do; `make score RERECORD=1` replaces one on purpose. The
+tab's Track record section and `reports/live_props.md` keep a running tally of the Strong picks: W-L-push,
+win rate, profit, ROI, and what the model expected them to make (the sum of each pick's value per $100).
+Actual profit well below expected means the model is overconfident. About 52.4% wins breaks even at -110.
 
 Props are stored in `data/raw/odds_props/` and are not committed (check The Odds API's terms before
 publishing their data). Historical props aren't on the free plan, so the comparison starts from your
