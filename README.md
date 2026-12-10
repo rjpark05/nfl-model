@@ -28,7 +28,7 @@ You don't need to download any NFL data first.
 Requires Python 3.12.
 
 ```bash
-git clone https://github.com/<github-user>/nfl-model.git
+git clone https://github.com/rjpark05/nfl-model.git
 cd nfl-model
 
 python3.12 -m venv .venv            # or: make setup
