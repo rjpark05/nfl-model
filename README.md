@@ -74,6 +74,46 @@ on Friday, so refreshing on the weekend is what removes players ruled out for Su
 Other commands: `make backfill` (first run, downloads 2018+ data, takes a while), `make update`, `make db`,
 `make backtest`, `make test`, `make dashboard`, `make new-season SEASON=2027`.
 
+## The context model and how it's evaluated
+
+`gbm_context` (`src/models/gbm.py`) projects each stat with its own LightGBM model, then scores the stat
+line like every other model. QB, RB, WR and TE only. Its inputs (`src/features/context.py`):
+
+| Group | Features |
+|---|---|
+| Recent form | the stat averages (last 3, last 5, EWM, season, shrunk season) |
+| Role & usage | snap share, target share, carry share, red-zone and goal-line shares, air-yards share (EWM and last 5) |
+| Last-5 trend | slope of targets, carries, pass attempts, snap share and fantasy points over the last 5 games; weeks since last game; changed teams |
+| Efficiency | yards per target / carry / attempt, catch rate, TD rates (last 16 games) |
+| Team offense | plays, dropbacks, rushes, neutral-situation pass rate, pass rate over expected, EPA per play, points |
+| Opponent defense | EPA allowed (overall, pass, rush), sacks, points allowed, and what it allowed to the position: fantasy points, targets, carries, yards, TDs (index vs league average, and rank) |
+| Vegas lines | team implied total, spread, game total |
+| Venue & rest | home/away, rest days and rest advantage, dome, division game, primetime, short week |
+| Availability | own Questionable/Doubtful status; target, carry and air-yards share of teammates newly out (played last game, Out/Doubtful or off the active roster now) or newly back; starting QB out |
+
+Players ruled Out aren't projected. Everything from past games goes through the `as_of` guard, and a
+leakage test corrupts every future game and team result and requires identical features. The target
+week's schedule, lines and injury report are used as pre-game information. (Backtest caveat: nflverse
+lines are closing lines, slightly sharper than Thursday's.)
+
+**Evaluation.** Walk-forward from 2019: every week is predicted by a model trained only on earlier weeks.
+Design decisions were made on 2019–2023; 2024–2026 is a holdout. Against the best average (`avg_ewm`), on
+the holdout:
+
+| | avg_ewm | gbm_context | difference (95% CI) | weeks won |
+|---|---|---|---|---|
+| Fantasy-point MAE | 4.04 | 3.89 | −0.15 (−0.19 to −0.12) | 72% |
+| Rank correlation (Spearman, within position-week) | 0.640 | 0.672 | +0.033 (+0.026 to +0.040) | 85% |
+| Top-N hit rate | 51.3% | 52.3% | +0.9 pts (−0.3 to +2.2) | 57% (ties excluded) |
+
+Volume is where it gains most: QB pass-attempt MAE 8.0 vs 8.6, RB carries 2.89 vs 3.04, WR targets 1.80
+vs 1.87. It helps most for players listed questionable (−7.6% MAE), players back from 2+ weeks away (−7.0%),
+players whose volume is trending down (−5.6%) and tough matchups (−3.8%). It barely helps when a teammate
+is newly out (−0.5% to −0.8%), so that's the next thing to improve. Recent form and role carry most of
+the model's weight; Vegas lines matter most for QB attempts. The full report, with calibration and
+per-stat bias, is in `reports/backtest_half_ppr.md` and the dashboard's Model evaluation tab. The floor and
+ceiling (10th/90th percentile) come from the model's own out-of-sample misses (`src/eval/uncertainty.py`).
+
 ## Sportsbook comparison (optional)
 
 The Sportsbook lines tab compares the model with DraftKings and FanDuel player props: passing yards,
