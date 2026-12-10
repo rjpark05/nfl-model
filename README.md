@@ -59,6 +59,7 @@ scripts/       CLI entry points
 tests/         leakage tests and others
 notebooks/     exploration only (nothing downstream depends on them)
 predictions/   weekly prediction log
+reports/       backtest summaries (committed, to track progress over time)
 ```
 
 ## Roadmap
