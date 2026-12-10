@@ -4,7 +4,7 @@ how well the models have done.
     streamlit run dashboard/app.py      (or: make dashboard)
 
 Reads committed files (predictions/, reports/data/), so it works from a fresh clone. Two parts need
-local data that isn't committed: sportsbook props (make lines, needs ODDS_API_KEY) and the full
+local data that isn't committed: sportsbook props (make lines, asks for an Odds API key) and the full
 backtest predictions behind Player history (make backfill, then make backtest).
 """
 from __future__ import annotations
@@ -415,8 +415,9 @@ def tab_lines() -> None:
         st.info(
             "No sportsbook props archived for this week yet. To compare with DraftKings and FanDuel:\n\n"
             "1. Get a free API key at https://the-odds-api.com (500 credits a month; a full week costs about 112).\n"
-            "2. Add it to your shell: `export ODDS_API_KEY=your-key` (put it in `~/.zshrc` to keep it).\n"
-            "3. Run `make lines` before the games (re-run closer to kickoff for sharper lines), then refresh this page.\n\n"
+            "2. Run `make lines` in a terminal before the games. It asks for the key and caches it for a few hours "
+            "(or set `ODDS_API_KEY`).\n"
+            "3. Re-run `make lines` closer to kickoff for sharper lines, then refresh this page.\n\n"
             "Lines are stored locally in `data/raw/odds_props/` and aren't committed to the repo.")
         return
     st.caption("DraftKings and FanDuel player props (latest pull before each game) next to the context model. "

@@ -98,3 +98,95 @@ def test_prob_over_decreases_with_line():
     t = pl.DataFrame(rows, schema=["fantasy_pos", "stat", "bin", "lo", "hi", "pct", "resid"], orient="row")
     ps = [prob_over(t, "WR", "receiving_yards", 60.0, line) for line in (30.0, 60.0, 90.0)]
     assert ps[0] > ps[1] > ps[2]
+
+
+# --- Odds API key cache ---------------------------------------------------------------------------
+import datetime as _dt
+import io
+import json as _json
+import stat
+import urllib.error
+
+import pytest
+
+from src.ingest import odds
+
+
+def test_key_cache_roundtrip_expiry_and_permissions(tmp_path):
+    path = tmp_path / "k" / "key.json"
+    assert odds.cached_key(path) is None
+    odds.cache_key("abc123", 2, path)
+    assert odds.cached_key(path) == "abc123"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    past = (_dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(minutes=1)).isoformat()
+    path.write_text(_json.dumps({"key": "abc123", "expires_at": past}))
+    assert odds.cached_key(path) is None and not path.exists()   # expired -> deleted
+    path.write_text("not json")
+    assert odds.cached_key(path) is None and not path.exists()   # corrupt -> deleted
+
+
+def test_parse_hours():
+    assert odds.parse_hours("") == odds.DEFAULT_CACHE_HOURS
+    assert odds.parse_hours(" 6 ") == 6
+    for bad in ("0", "-1", "25", "abc"):
+        with pytest.raises(ValueError):
+            odds.parse_hours(bad)
+
+
+def test_key_order_env_then_cache_then_prompt(tmp_path, monkeypatch):
+    monkeypatch.setattr(odds, "KEY_CACHE", tmp_path / "key.json")
+    monkeypatch.setenv("ODDS_API_KEY", "envkey")
+    odds.cache_key("cachedkey", 1)
+    assert odds.api_key() == ("envkey", "env")
+    monkeypatch.delenv("ODDS_API_KEY")
+    assert odds.api_key() == ("cachedkey", "cache")
+    odds.forget_key()
+    monkeypatch.setattr(odds, "prompt_key", lambda: "typed")
+    assert odds.api_key() == ("typed", "prompt")
+
+
+def test_no_terminal_means_missing_key(tmp_path, monkeypatch):
+    monkeypatch.setattr(odds, "KEY_CACHE", tmp_path / "key.json")
+    monkeypatch.delenv("ODDS_API_KEY", raising=False)
+    monkeypatch.setattr(odds.sys, "stdin", io.StringIO(""))
+    with pytest.raises(odds.MissingKey):
+        odds.api_key()
+
+
+def _http_error(code, body):
+    return urllib.error.HTTPError("u", code, "err", {}, io.BytesIO(_json.dumps(body).encode()))
+
+
+def test_errors_classified(monkeypatch):
+    def raiser(err):
+        def f(*a, **k):
+            raise err
+        return f
+    monkeypatch.setattr(odds.urllib.request, "urlopen",
+                        raiser(_http_error(401, {"message": "API key is invalid", "error_code": "INVALID_KEY"})))
+    with pytest.raises(odds.KeyRejected):
+        odds._get("k", "/events")
+    monkeypatch.setattr(odds.urllib.request, "urlopen",
+                        raiser(_http_error(401, {"message": "Usage quota has been reached",
+                                                 "error_code": "OUT_OF_USAGE_CREDITS"})))
+    with pytest.raises(odds.OutOfCredits):
+        odds._get("k", "/events")
+
+
+def test_rejected_cached_key_is_dropped_and_reprompted_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(odds, "KEY_CACHE", tmp_path / "key.json")
+    monkeypatch.delenv("ODDS_API_KEY", raising=False)
+    odds.cache_key("stale", 1)
+    monkeypatch.setattr(odds, "prompt_key", lambda: "fresh")
+
+    def fake_get(key, path, **params):
+        if key == "stale":
+            raise odds.KeyRejected("bad")
+        return [], {"x-requests-remaining": "500"}
+    monkeypatch.setattr(odds, "_get", fake_get)
+    key, events, _ = odds._events()
+    assert key == "fresh" and events == [] and not (tmp_path / "key.json").exists()
+
+    monkeypatch.setattr(odds, "prompt_key", lambda: "stale")    # a typed key that's rejected stops
+    with pytest.raises(odds.MissingKey):
+        odds._events()

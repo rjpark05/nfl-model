@@ -1,6 +1,9 @@
 """Pull DraftKings and FanDuel player props for a week's games that haven't started.
 
-    ODDS_API_KEY=... python -m scripts.fetch_lines [--season 2026 --week 14] [--extra-markets]
+    python -m scripts.fetch_lines [--season 2026 --week 14] [--extra-markets] [--forget-key]
+
+Uses ODDS_API_KEY if set, else a key cached by an earlier run, else asks for the key and how many
+hours to keep it (see src/ingest/odds.py).
 
 Archives to data/raw/odds_props/ (gitignored). The dashboard's Sportsbook tab compares them with the
 logged projections; make score grades both once the games are played. Best run close to kickoff
@@ -14,7 +17,7 @@ import polars as pl
 from scripts._common import setup_logging
 from src.config import current_season
 from src.features.data import query
-from src.ingest.odds import MARKETS, OPTIONAL_MARKETS, MissingKey, fetch_props
+from src.ingest.odds import KEY_CACHE, MARKETS, OPTIONAL_MARKETS, MissingKey, OutOfCredits, fetch_props, forget_key
 
 
 def main() -> None:
@@ -24,7 +27,12 @@ def main() -> None:
     p.add_argument("--week", type=int)
     p.add_argument("--extra-markets", action="store_true",
                    help=f"also pull {', '.join(OPTIONAL_MARKETS)} (costs more API credits)")
+    p.add_argument("--forget-key", action="store_true", help="delete the cached API key and exit")
     a = p.parse_args()
+    if a.forget_key:
+        forget_key()
+        print(f"removed cached key ({KEY_CACHE})")
+        return
     season = a.season or current_season()
     week = a.week or int(nfl.get_current_week())
     games = query(f"""
@@ -37,6 +45,10 @@ def main() -> None:
         path, usage = fetch_props(season, week, games, markets)
     except MissingKey as e:
         raise SystemExit(str(e))
+    except OutOfCredits as e:
+        raise SystemExit(f"out of Odds API credits for this month: {e}")
+    except KeyboardInterrupt:
+        raise SystemExit("\ncancelled")
     print(f"saved {path}" if path else "nothing saved")
     print(f"Odds API credits: used {usage.get('x-requests-used')}, remaining {usage.get('x-requests-remaining')}")
 

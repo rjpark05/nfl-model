@@ -47,7 +47,7 @@ in the terminal. If port 8501 is busy, add `--server.port 8502`.
 |---|---|---|
 | Fantasy rankings | The week's rankings by position (or FLEX): projected points with a floor-to-ceiling range, projected volume, last-5 volume trend, matchup, Vegas implied total and spread, injury status, and the FantasyPros expert rank. Players ruled Out are left out and listed separately. | `predictions/` (committed) |
 | Player outlook | One player's projection for the week: stat line, floor and ceiling, matchup and game setting, teammates out, his last 5 games next to this week's projection, and a "why" chart of what moved his projected volume. Sportsbook props too, if archived. | `predictions/` (committed) |
-| Sportsbook lines | DraftKings and FanDuel player props next to the model: line, no-vig probability of the over, model projection, model probability, edge. | `make lines` with an `ODDS_API_KEY` (local only) |
+| Sportsbook lines | DraftKings and FanDuel player props next to the model: line, no-vig probability of the over, model projection, model probability, edge. | `make lines` with an Odds API key (local only) |
 | Model evaluation | Context model vs the averages: holdout results with confidence intervals, by season and position, by situation, calibration, what drives the projections, per-stat bias. | `reports/data/` (committed) |
 | Live results | How logged projections did once the games were played, rankings vs FantasyPros experts, and graded sportsbook lines. | `make score` |
 | Player history | One player's projected vs. actual points, game by game, since 2019. | the full local backtest (`make backfill`, then `make backtest`) |
@@ -63,7 +63,7 @@ make predict          # Thu before TNF: refresh data, log this week's projection
 git add predictions && git commit -m "Week N projections"   # timestamps the log
 
 make predict-refresh  # Sat/Sun, after the final injury report: re-project games that haven't started
-make lines            # optional: archive DraftKings/FanDuel props for the comparison (needs ODDS_API_KEY)
+make lines            # optional: archive DraftKings/FanDuel props for the comparison (asks for an Odds API key)
 git add predictions && git commit -m "Week N refresh"
 ```
 
@@ -121,8 +121,12 @@ TDs and attempts; rushing yards and attempts; receptions and receiving yards. Pr
 [The Odds API](https://the-odds-api.com).
 
 1. Get a free key there. The free plan has 500 credits a month; one full-week pull costs about 112.
-2. `export ODDS_API_KEY=your-key` (add it to `~/.zshrc` to keep it). Never commit the key.
-3. `make lines` before the games. Run it again closer to kickoff for sharper lines; the latest pull
+2. `make lines` before the games. If `ODDS_API_KEY` isn't set and no key is cached, it asks for the key
+   (typed hidden) and how many hours to keep it (default 4, max 24). The key is cached outside the repo
+   in `~/.cache/nfl-model/odds_api_key.json`, readable only by you, and asked for again once it expires.
+   A rejected key is dropped from the cache. `make lines FORGET_KEY=1` clears it. `export ODDS_API_KEY=...`
+   still works and takes priority. Never commit the key.
+3. Run `make lines` again closer to kickoff for sharper lines; the latest pull
    before each game is the one compared and graded.
 
 Props are stored in `data/raw/odds_props/` and are not committed (check The Odds API's terms before

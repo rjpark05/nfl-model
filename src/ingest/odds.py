@@ -1,19 +1,25 @@
 """Sportsbook player props (DraftKings, FanDuel) from The Odds API (https://the-odds-api.com).
 
-Needs an API key in the ODDS_API_KEY environment variable (the free plan is enough for weekly pulls).
+API key: ODDS_API_KEY if set; otherwise a key cached by an earlier run (see KEY_CACHE); otherwise
+make lines asks for one in the terminal and caches it for a few hours (default 4). The cache lives
+outside the repo, readable only by you; a rejected key is dropped from it. Clear it with
+make lines FORGET_KEY=1.
 Each pull is archived to data/raw/odds_props/season=YYYY/week=WW/<UTC time>.parquet (gitignored).
 Like FantasyPros weekly rankings, props are a current-only snapshot: history exists only from the
 first pull on, so archive every week you want to compare.
 
-Cost on The Odds API: each game costs (number of markets) credits per pull, about 16 games x 7
+Cost on The Odds API: /events is free; each game costs (markets returned x regions) credits per pull, about 16 games x 7
 markets = 112 credits for a full week with the default markets. The free plan has 500 a month.
 """
 from __future__ import annotations
 
 import datetime as dt
+import getpass
 import json
 import logging
 import os
+import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -39,23 +45,131 @@ MARKETS = {
 OPTIONAL_MARKETS = {"player_pass_completions": "completions", "player_pass_interceptions": "passing_interceptions"}
 
 
+KEY_CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "nfl-model" / "odds_api_key.json"
+DEFAULT_CACHE_HOURS = 4.0
+MAX_CACHE_HOURS = 24.0
+
+
 class MissingKey(RuntimeError):
-    pass
+    """No usable key: none set, none cached, and no terminal to ask in (or the key was rejected)."""
 
 
-def api_key() -> str:
-    key = os.environ.get("ODDS_API_KEY", "").strip()
-    if not key:
-        raise MissingKey("set ODDS_API_KEY (free key from https://the-odds-api.com) to fetch sportsbook lines")
+class KeyRejected(RuntimeError):
+    """The API refused the key (wrong, deactivated)."""
+
+
+class OutOfCredits(RuntimeError):
+    """The key is valid but this month's credits are used up."""
+
+
+def cached_key(path: Path | None = None) -> str | None:
+    """The cached key if it hasn't expired; an expired or unreadable cache is deleted."""
+    path = path or KEY_CACHE
+    try:
+        data = json.loads(path.read_text())
+        if dt.datetime.fromisoformat(data["expires_at"]) > dt.datetime.now(dt.timezone.utc) and data["key"]:
+            return data["key"]
+    except FileNotFoundError:
+        return None
+    except (ValueError, KeyError, TypeError):
+        pass
+    forget_key(path)
+    return None
+
+
+def cache_key(key: str, hours: float, path: Path | None = None) -> dt.datetime:
+    """Store the key until now + hours, in a file only the current user can read."""
+    path = path or KEY_CACHE
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    expires = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=hours)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump({"key": key, "expires_at": expires.isoformat()}, f)
+    os.chmod(path, 0o600)
+    return expires
+
+
+def forget_key(path: Path | None = None) -> None:
+    (path or KEY_CACHE).unlink(missing_ok=True)
+
+
+def parse_hours(text: str) -> float:
+    """Hours to keep the key: blank means the default; must be > 0 and at most MAX_CACHE_HOURS."""
+    text = text.strip()
+    if not text:
+        return DEFAULT_CACHE_HOURS
+    hours = float(text)
+    if not 0 < hours <= MAX_CACHE_HOURS:
+        raise ValueError(f"hours must be more than 0 and at most {MAX_CACHE_HOURS:g}")
+    return hours
+
+
+def prompt_key() -> str:
+    """Ask for the key and how long to keep it, then cache it. Needs an interactive terminal."""
+    if not sys.stdin.isatty():
+        raise MissingKey("no Odds API key: set ODDS_API_KEY or run make lines in a terminal to enter one "
+                         "(free key from https://the-odds-api.com)")
+    key = ""
+    while not key:
+        key = getpass.getpass("Odds API key (input hidden): ").strip()
+    while True:
+        try:
+            hours = parse_hours(input(f"Keep it for how many hours? [{DEFAULT_CACHE_HOURS:g}]: "))
+            break
+        except ValueError as e:
+            print(f"  {e}")
+    expires = cache_key(key, hours)
+    print(f"Key cached until {expires.astimezone():%a %H:%M %Z} in {KEY_CACHE}")
     return key
 
 
-def _get(path: str, **params) -> tuple[object, dict]:
-    q = urllib.parse.urlencode({"apiKey": api_key(), **params})
+def api_key() -> tuple[str, str]:
+    """(key, source): ODDS_API_KEY, then an unexpired cached key, then ask. source is env/cache/prompt."""
+    key = os.environ.get("ODDS_API_KEY", "").strip()
+    if key:
+        return key, "env"
+    key = cached_key()
+    if key:
+        return key, "cache"
+    return prompt_key(), "prompt"
+
+
+def _get(key: str, path: str, **params) -> tuple[object, dict]:
+    q = urllib.parse.urlencode({"apiKey": key, **params})
     req = urllib.request.Request(f"{API}{path}?{q}", headers={"User-Agent": "nfl-model"})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        usage = {k: r.headers.get(k) for k in ("x-requests-remaining", "x-requests-used", "x-requests-last")}
-        return json.loads(r.read()), usage
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            usage = {k: r.headers.get(k) for k in ("x-requests-remaining", "x-requests-used", "x-requests-last")}
+            return json.loads(r.read()), usage
+    except urllib.error.HTTPError as e:
+        try:
+            body = json.loads(e.read() or b"{}")
+        except ValueError:
+            body = {}
+        msg = f"{body.get('message') or e.reason} ({body.get('error_code') or e.code})"
+        if "USAGE" in str(body.get("error_code", "")).upper() or "quota" in msg.lower():
+            raise OutOfCredits(msg) from None
+        if e.code == 401:
+            raise KeyRejected(msg) from None
+        raise
+
+
+def _events() -> tuple[str, list, dict]:
+    """Resolve a working key with the /events call (it costs no credits). A rejected cached key is
+    dropped and you're asked for another once; a rejected ODDS_API_KEY or typed key stops here."""
+    for attempt in range(2):
+        key, source = api_key()
+        try:
+            events, usage = _get(key, "/events")
+            return key, events, usage
+        except KeyRejected as e:
+            if source == "env":
+                raise MissingKey(f"ODDS_API_KEY was rejected: {e}") from None
+            forget_key()
+            if source == "prompt" or attempt:
+                raise MissingKey(f"that key was rejected: {e}") from None
+            log.warning("cached Odds API key was rejected (%s); asking for a new one", e)
+    raise AssertionError("unreachable")
 
 
 def odds_dir(season: int, week: int) -> Path:
@@ -68,7 +182,7 @@ def fetch_props(season: int, week: int, games: pl.DataFrame, markets: list[str] 
     markets = markets or list(MARKETS)
     from src.features.data import query
     names = dict(query("select team_name, team_abbr from raw_teams").iter_rows())
-    events, usage = _get("/events")
+    key, events, usage = _events()
     wanted = {(r["team"], r["opponent"]) for r in games.iter_rows(named=True)}
     lo, hi = games["kickoff_utc"].min() - dt.timedelta(days=1), games["kickoff_utc"].max() + dt.timedelta(days=1)
     rows = []
@@ -78,8 +192,14 @@ def fetch_props(season: int, week: int, games: pl.DataFrame, markets: list[str] 
         home, away = names.get(ev["home_team"]), names.get(ev["away_team"])
         if not (lo <= start <= hi) or (home, away) not in wanted or start <= fetched:
             continue
-        data, usage = _get(f"/events/{ev['id']}/odds", regions="us", markets=",".join(markets),
-                           bookmakers=",".join(BOOKMAKERS), oddsFormat="american")
+        try:
+            data, usage = _get(key, f"/events/{ev['id']}/odds", regions="us", markets=",".join(markets),
+                               bookmakers=",".join(BOOKMAKERS), oddsFormat="american")
+        except OutOfCredits as e:
+            if not rows:
+                raise
+            log.warning("out of Odds API credits (%s); saving the games pulled so far", e)
+            break
         for b in data.get("bookmakers", []):
             for m in b.get("markets", []):
                 for o in m.get("outcomes", []):
