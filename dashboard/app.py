@@ -135,14 +135,17 @@ def tab_projections() -> None:
     cols = ["player_name", "fantasy_pos", "team", "opponent", "injury_status", fp, "implied_total",
             "snap_share_l3", "target_share_l3"] + [s for g in ("passing", "rushing", "receiving") for s in PROJECTED_STATS[g]]
     st.dataframe(
-        df.select(cols).to_pandas(), hide_index=True, width="stretch",
+        df.select(cols).with_columns(pl.col("injury_status").fill_null("")).to_pandas(),
+        hide_index=True, width="stretch",
         column_config={
             fp: st.column_config.NumberColumn("Proj pts", format="%.1f"),
-            "player_name": "Player", "fantasy_pos": "Pos",
+            "player_name": "Player", "fantasy_pos": "Pos", "team": "Team", "opponent": "Opp",
+            "injury_status": "Injury",
             "snap_share_l3": st.column_config.NumberColumn("Snap % (L3)", format="percent"),
             "target_share_l3": st.column_config.NumberColumn("Tgt % (L3)", format="percent"),
-            **{s: st.column_config.NumberColumn(format="%.1f") for s in
-               ["implied_total"] + [s for g in ("passing", "rushing", "receiving") for s in PROJECTED_STATS[g]]},
+            "implied_total": st.column_config.NumberColumn("Team implied pts", format="%.1f"),
+            **{s: st.column_config.NumberColumn(s.replace("_", " ").capitalize(), format="%.1f")
+               for g in ("passing", "rushing", "receiving") for s in PROJECTED_STATS[g]},
         },
     )
     st.download_button("Download as CSV", df.select(cols).write_csv(), f"{stem}_{model}_{fmt}.csv", "text/csv")
