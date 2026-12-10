@@ -286,8 +286,10 @@ def tab_player_week() -> None:
         k[1].metric("Floor / ceiling", f"{r[f'{fp}_lo']:.1f} / {r[f'{fp}_hi']:.1f}", help="10th / 90th percentile outcome")
     k[2].metric("Position rank", f"{pos}{r['pos_rank']}")
     if r.get("ecr_pos_rank") is not None:
+        gap = r["ecr_pos_rank"] - r["pos_rank"]
         k[3].metric("Expert rank (FantasyPros)", f"{pos}{r['ecr_pos_rank']}",
-                    delta=f"{r['ecr_pos_rank'] - r['pos_rank']:+d} spots vs experts", delta_color="off")
+                    delta=(f"model ranks him {abs(gap)} spot{'s' * (abs(gap) != 1)} "
+                           f"{'higher' if gap > 0 else 'lower'}") if gap else None, delta_color="off")
     vs, vlabel = VOLUME[pos]
     k[4].metric(f"Projected {vlabel.lower()}", f"{r[vs]:.1f}")
 
@@ -310,21 +312,28 @@ def tab_player_week() -> None:
              if r.get("avail_vacated_target_share") is not None else "—"),
             ("Starting QB out", "Yes" if r.get("avail_qb_out") else "No"),
         ]
-        st.dataframe(pl.DataFrame(rows, schema=["", "value"], orient="row").to_pandas(), hide_index=True, width="stretch")
+        st.dataframe(pl.DataFrame(rows, schema=["Factor", "This week"], orient="row").to_pandas(),
+                     hide_index=True, width="stretch")
     with right:
-        why = [g for g in WHY_GROUPS if f"why_{g}" in has and r.get(f"why_{g}") is not None]
-        if why:
-            vals = [(g, r[f"why_{g}"]) for g in why]
-            vals = sorted(vals, key=lambda x: abs(x[1]), reverse=True)
+        own = [g for g in ("Recent form", "Role & usage") if r.get(f"why_{g}") is not None]
+        ctxg = [g for g in WHY_GROUPS if g not in own and r.get(f"why_{g}") is not None]
+        if ctxg:
+            base = 1.0
+            for g in own:
+                base *= 1 + r[f"why_{g}"]
+            vals = sorted(((g, r[f"why_{g}"]) for g in ctxg), key=lambda x: abs(x[1]), reverse=True)
             fig = go.Figure(go.Bar(
                 x=[v * 100 for _, v in vals][::-1], y=[g for g, _ in vals][::-1], orientation="h",
                 marker_color=[UP if v >= 0 else DOWN for _, v in vals][::-1], marker_line_width=0,
                 hovertemplate="%{y}: %{x:+.1f}%<extra></extra>"))
-            fig.update_layout(title=f"Why: what moves his projected {vlabel.lower()} (vs a typical {pos})",
-                              xaxis_title="% change in projected volume")
+            fig.add_vline(x=0, line_color=NEUTRAL, line_width=1)
+            fig.update_layout(title=f"Why: what moves his projected {vlabel.lower()} this week",
+                              xaxis_title=f"% change in projected {vlabel.lower()}")
             st.plotly_chart(style(fig, 330), width="stretch")
-            st.caption("From the context model's breakdown of its own prediction (SHAP values). Blue raises the "
-                       "projection, red lowers it.")
+            st.caption(f"His own recent form and role put him at {base - 1:+.0%} {vlabel.lower()} vs a typical {pos}. "
+                       "The bars are what this week's context adds on top: matchup, game script (Vegas), "
+                       "teammates in or out, trend, venue. From the context model's breakdown of its own "
+                       "prediction (SHAP values). Blue raises the projection, red lowers it.")
         else:
             st.info("The 'why' breakdown comes with the context model (gbm_context).")
 
@@ -337,7 +346,8 @@ def tab_player_week() -> None:
             tbl = g.select(
                 (pl.col("season").cast(str) + " wk" + pl.col("week").cast(str)).alias("game"), "opponent",
                 pl.col("snap_share"), *[pl.col(s) for s in stats], pl.col(fp))
-            proj = pl.DataFrame({"game": ["This week (proj.)"], "opponent": [r["opponent"]], "snap_share": [None],
+            proj = pl.DataFrame({"game": ["This week (proj.)"], "opponent": [r["opponent"]],
+                                 "snap_share": [None], 
                                  **{s: [r[s]] for s in stats}, fp: [r[fp]]})
             avg = tbl.select(pl.lit("Last-5 average").alias("game"), pl.lit("").alias("opponent"),
                              *[pl.col(c).mean() for c in ["snap_share", *stats, fp]])
@@ -348,15 +358,20 @@ def tab_player_week() -> None:
                 **{s: st.column_config.NumberColumn(STAT_LABELS.get(s, s), format="%.1f") for s in stats}})
 
             c1, c2 = st.columns(2)
-            games = tbl["game"].to_list() + ["This week"]
+            games = tbl["game"].to_list()
             for col, measure, label in ((c1, vs, vlabel), (c2, fp, f"{FORMAT_LABELS[fmt]} points")):
-                vals = g[measure].to_list() + [r[measure]]
-                fig = go.Figure(go.Bar(x=games, y=vals, marker_color=[NEUTRAL] * g.height + [UP], marker_line_width=0,
-                                       hovertemplate="%{x}: %{y:.1f}<extra></extra>"))
+                fig = go.Figure()
+                fig.add_bar(x=games, y=g[measure].to_list(), name="Actual", marker_color=NEUTRAL, marker_line_width=0,
+                            hovertemplate="%{x}: %{y:.1f}<extra></extra>")
+                err = None
                 if measure == fp and r.get(f"{fp}_lo") is not None:
-                    fig.data[0].error_y = dict(type="data", symmetric=False, array=[0] * g.height + [r[f"{fp}_hi"] - r[fp]],
-                                               arrayminus=[0] * g.height + [r[fp] - r[f"{fp}_lo"]], color=NEUTRAL)
-                fig.update_layout(title=f"{label}: last {g.height} games, then projected", yaxis_title=label)
+                    err = dict(type="data", symmetric=False, array=[r[f"{fp}_hi"] - r[fp]],
+                               arrayminus=[r[fp] - r[f"{fp}_lo"]], color=NEUTRAL)
+                fig.add_bar(x=["This week"], y=[r[measure]], name="Projected", marker_color=UP, marker_line_width=0,
+                            error_y=err, hovertemplate="Projected: %{y:.1f}<extra></extra>")
+                fig.update_layout(title=f"{label}: last {g.height} games, then projected"
+                                        + (" (whisker: 10th–90th pct)" if err else ""),
+                                  yaxis_title=label, showlegend=False)
                 col.plotly_chart(style(fig, 300), width="stretch")
 
     lines = load_lines(stem)
