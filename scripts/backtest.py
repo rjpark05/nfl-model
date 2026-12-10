@@ -1,61 +1,65 @@
-"""Run the walk-forward backtest and print/save the results.
+"""Walk-forward backtest of every model; prints results and saves them.
 
-    python -m scripts.backtest [--start 2019] [--target fp_ppr]
+    python -m scripts.backtest [--start 2019] [--format half_ppr]
 
-Writes data/processed/backtest/{predictions,position_week_metrics}.parquet and
-reports/backtest_<target>.md (committed, so results are tracked over time).
+Writes data/processed/backtest/*.parquet (full predictions) and reports/backtest_<format>.md
+(committed, so results are tracked over time).
 """
 import argparse
 
 import polars as pl
 
-from scripts._common import setup_logging
+from scripts._common import md_table, setup_logging
 from src.config import PROCESSED, ROOT
 from src.eval.backtest import default_targets, make_dataset, walk_forward
-from src.eval.metrics import position_week_metrics, summarize
+from src.eval.metrics import position_week_metrics, stat_errors, summarize
 from src.features.data import player_games
-from src.models.baselines import LastN, SeasonToDate
+from src.models.stat_averages import all_average_models
+from src.scoring import DEFAULT_FORMAT, FORMATS
 
 
 def main() -> None:
     setup_logging()
     p = argparse.ArgumentParser()
     p.add_argument("--start", type=int, default=2019, help="first season to evaluate (earlier seasons are history only)")
-    p.add_argument("--target", default="fp_ppr", choices=["fp_ppr", "fp_half_ppr", "fp_std"])
+    p.add_argument("--format", default=DEFAULT_FORMAT, choices=FORMATS)
     a = p.parse_args()
 
     pg = player_games()
     targets = default_targets(pg, a.start)
-    data = make_dataset(pg, targets, a.target)
-    models = [LastN(3, a.target), LastN(5, a.target), SeasonToDate(a.target)]
-    preds = walk_forward(data, models, targets)
+    data = make_dataset(pg, targets, a.format)
+    preds = walk_forward(data, all_average_models(), targets, a.format)
     pw = position_week_metrics(preds)
+    se = stat_errors(preds)
 
     out = PROCESSED / "backtest"
     out.mkdir(parents=True, exist_ok=True)
-    preds.write_parquet(out / f"predictions_{a.target}.parquet")
-    pw.write_parquet(out / f"position_week_metrics_{a.target}.parquet")
+    preds.write_parquet(out / f"predictions_{a.format}.parquet")
+    pw.write_parquet(out / f"position_week_metrics_{a.format}.parquet")
+
+    overall = summarize(pw).sort("mae")
+    by_pos = summarize(pw, ["fantasy_pos"]).pivot(on="model", index="fantasy_pos", values="mae")
+    by_season = summarize(pw, ["season"]).pivot(on="model", index="season", values="mae").sort("season")
+    stat_mae = se.pivot(on="model", index=["fantasy_pos", "stat", "actual_mean"], values="mae")
 
     pl.Config.set_tbl_rows(100)
+    pl.Config.set_tbl_cols(20)
     pl.Config.set_tbl_hide_dataframe_shape(True)
-    overall = summarize(pw)
-    by_pos = summarize(pw, ["fantasy_pos"])
-    by_season = summarize(pw, ["season"]).pivot(on="model", index="season", values="mae").sort("season")
-    print(overall, by_pos, "MAE by season", by_season, sep="\n\n")
+    print("FANTASY POINTS", overall, "MAE by position", by_pos, "MAE by season", by_season,
+          "STAT MAE (per player-game)", stat_mae, sep="\n\n")
 
     reports = ROOT / "reports"
     reports.mkdir(exist_ok=True)
-    def md(df: pl.DataFrame) -> str:
-        cols = df.columns
-        rows = ["| " + " | ".join(cols) + " |", "|" + "---|" * len(cols)]
-        rows += ["| " + " | ".join(str(v) for v in r) + " |" for r in df.iter_rows()]
-        return "\n".join(rows)
-    (reports / f"backtest_{a.target}.md").write_text(
-        f"# Walk-forward backtest: {a.target}\n\n"
+    (reports / f"backtest_{a.format}.md").write_text(
+        f"# Walk-forward backtest ({a.format})\n\n"
         f"Target weeks: {targets[0]} to {targets[-1]} (regular season, {len(targets)} weeks). "
-        f"Universe: players who played that week and have at least one prior game. "
-        f"Metrics are computed per position-week, then averaged.\n\n"
-        f"## Overall\n\n{md(overall)}\n\n## By position\n\n{md(by_pos)}\n\n## MAE by season\n\n{md(by_season)}\n"
+        f"Universe: players who played that week and have at least one prior game "
+        f"({preds.filter(pl.col('model') == preds['model'][0]).height:,} player-games). "
+        f"Fantasy-point metrics are computed per position-week, then averaged. Points come from the "
+        f"projected stat line.\n\n"
+        f"## Fantasy points\n\n{md_table(overall)}\n\n## Fantasy-point MAE by position\n\n{md_table(by_pos)}\n\n"
+        f"## Fantasy-point MAE by season\n\n{md_table(by_season)}\n\n"
+        f"## Stat MAE by position (per player-game)\n\n{md_table(stat_mae)}\n"
     )
 
 

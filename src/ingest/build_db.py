@@ -6,8 +6,8 @@ Tables
   team_game      one row per team per game: volume, tendencies, EPA for/against, lines, DST points
   player_game    one row per skill player per game: box score, snaps, red zone, lines, fantasy points
 
-Fantasy points are computed here from components (not taken from nflverse's columns) so every
-scoring format is defined in one place.
+Fantasy points are computed from components with the weights in src/scoring.py (not taken from
+nflverse's columns), so actual and projected points share one formula.
 """
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ import logging
 import duckdb
 
 from src.config import DB_DIR, DB_PATH, RAW
+from src.scoring import FORMATS, fantasy_points_sql
 
 log = logging.getLogger(__name__)
 
@@ -24,17 +25,6 @@ SEASONAL_VIEWS = [
     "ngs_receiving", "ftn_charting", "rosters_weekly", "depth_charts", "injuries", "participation",
 ]
 REFERENCE_VIEWS = ["ff_playerids", "players", "teams", "ff_rankings_draft"]
-
-# --- scoring ---------------------------------------------------------------------------------
-_OFF_FP_CORE = """
-    0.04 * passing_yards + 4 * passing_tds - 2 * passing_interceptions
-  + 0.1 * rushing_yards + 6 * rushing_tds
-  + 0.1 * receiving_yards + 6 * receiving_tds
-  + 2 * (passing_2pt_conversions + rushing_2pt_conversions + receiving_2pt_conversions)
-  - 2 * (sack_fumbles_lost + rushing_fumbles_lost + receiving_fumbles_lost)
-  + 6 * special_teams_tds
-"""
-
 
 def _glob(source: str) -> str:
     return str(RAW / source / "*.parquet")
@@ -107,12 +97,12 @@ def _team_game(con: duckdb.DuckDBPyConnection) -> None:
     with sched as (
         -- one row per team per game, from the team's perspective. team_line_margin = expected margin (positive = favored),
         -- which is the opposite sign of a betting spread. nflverse spread_line > 0 means the home team is favored.
-        select game_id, season, week, game_type, gameday, home_team team, away_team opponent, 1 is_home,
+        select game_id, season, week, game_type, gameday, gametime, home_team team, away_team opponent, 1 is_home,
                home_score points_for, away_score points_against, spread_line team_line_margin, total_line,
                (total_line + spread_line) / 2 implied_total, home_rest rest_days, roof, surface, temp, wind, div_game
         from raw_schedules
         union all
-        select game_id, season, week, game_type, gameday, away_team, home_team, 0,
+        select game_id, season, week, game_type, gameday, gametime, away_team, home_team, 0,
                away_score, home_score, -spread_line, total_line,
                (total_line - spread_line) / 2, away_rest, roof, surface, temp, wind, div_game
         from raw_schedules
@@ -222,11 +212,14 @@ def _player_game(con: duckdb.DuckDBPyConnection) -> None:
         coalesce(rz.rz_targets, 0) rz_targets, coalesce(rz.rz_carries, 0) rz_carries,
         coalesce(rz.gl_carries, 0) gl_carries, coalesce(rz.inside10_targets, 0) inside10_targets
         from base b left join rz using (game_id, player_id)
-    ), scored as (
-        select *, ({_OFF_FP_CORE})::double fp_std,
-               ({_OFF_FP_CORE} + 0.5 * receptions)::double fp_half_ppr,
-               ({_OFF_FP_CORE} + 1.0 * receptions)::double fp_ppr
+    ), derived as (
+        select *,
+            sack_fumbles_lost + rushing_fumbles_lost + receiving_fumbles_lost fumbles_lost,
+            passing_2pt_conversions + rushing_2pt_conversions + receiving_2pt_conversions two_pt_conversions
         from filled
+    ), scored as (
+        select *, {', '.join(f'({fantasy_points_sql(f)})::double fp_{f}' for f in FORMATS)}
+        from derived
     )
     select tg.season, tg.week, tg.game_type, tg.gameday, f.game_id, f.player_id, f.player_name, f.position,
            f.fantasy_pos, f.team, tg.opponent, tg.is_home, tg.team_line_margin, tg.total_line, tg.implied_total,

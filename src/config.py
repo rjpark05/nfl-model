@@ -14,9 +14,10 @@ PREDICTIONS = ROOT / "predictions"
 FIRST_SEASON = 2018
 SKILL_POSITIONS = ("QB", "RB", "WR", "TE")
 
-# Scoring: all three formats are computed; DEFAULT_SCORING picks the model target.
-SCORING_FORMATS = ("ppr", "half_ppr", "std")
-DEFAULT_SCORING = "ppr"
+# Scoring formats and weights live in src/scoring.py (default: half-PPR).
+
+# Model headlined in weekly output (every model is still logged). Chosen by backtest: see reports/.
+PRIMARY_MODEL = "avg_ewm"
 
 for _p in (RAW, PROCESSED, DB_DIR, PREDICTIONS):
     _p.mkdir(parents=True, exist_ok=True)
