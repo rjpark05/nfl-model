@@ -42,6 +42,9 @@ STAT_LABELS = {"attempts": "Pass attempts", "completions": "Completions", "passi
                "passing_tds": "Passing TDs", "passing_interceptions": "Interceptions", "carries": "Carries",
                "rushing_yards": "Rushing yards", "rushing_tds": "Rushing TDs", "targets": "Targets",
                "receptions": "Receptions", "receiving_yards": "Receiving yards", "receiving_tds": "Receiving TDs"}
+STAT_SHORT = {"attempts": "pass att", "completions": "comp", "passing_yards": "pass yds", "passing_tds": "pass TDs",
+              "passing_interceptions": "INTs", "carries": "carries", "rushing_yards": "rush yds",
+              "receptions": "rec", "receiving_yards": "rec yds"}
 WHY_GROUPS = ["Recent form", "Role & usage", "Last-5 trend", "Efficiency", "Team offense", "Opponent defense",
               "Vegas lines", "Venue & rest", "Availability"]
 
@@ -404,12 +407,222 @@ def lines_table(df: pl.DataFrame) -> pl.DataFrame:
                      "model_proj", "diff", "book_p_over", "model_p_over", "edge")
 
 
+TIER_STYLE = {  # background, text; status-style green for edges, amber for "check the news"
+    "Strong": ("#c3ebcc", "#0b5d1e"), "Lean": ("#e6f6e9", "#1d6b33"),
+    "Check news": ("#fcebc6", "#7a4f00"), "Pass": ("", ""),
+}
+TIER_LABEL = {"Strong": "●● Strong", "Lean": "● Lean", "Check news": "⚠ Check news", "Pass": "Pass"}
+SHOW = {"All props": None, "Edges only (Strong + Lean)": ["Strong", "Lean"], "Strong only": ["Strong"],
+        "Check news": ["Check news"]}
+PICK_COLS = {
+    "Tier": st.column_config.TextColumn("Tier", width=125),
+    "Player": st.column_config.TextColumn("Player"),
+    "Pos": st.column_config.TextColumn("Pos", width="small"),
+    "Game": st.column_config.TextColumn("Game", width="small"),
+    "Pick": st.column_config.TextColumn("Pick", help="The side of the line the model favors"),
+    "Best price": st.column_config.TextColumn("Best price", help="The book with the better line or price for this side"),
+    "Model": st.column_config.NumberColumn("Model proj", format="%.1f"),
+    "Book %": st.column_config.NumberColumn("Book chance", format="%.0f%%",
+                                            help="The book's chance for this side, with the vig removed"),
+    "Model %": st.column_config.NumberColumn("Model chance", format="%.0f%%",
+                                             help="The model's chance for this side, from its own past misses, "
+                                                  "adjusted for its average lean on this stat"),
+    "Edge": st.column_config.NumberColumn("Edge", format="+%.0f pts",
+                                          help="Model chance − book chance, in percentage points"),
+    "Last 5": st.column_config.TextColumn("Last 5", help="Games this season that cleared this side of the line"),
+    "Other book": st.column_config.TextColumn("Other book"),
+}
+
+
+def _price(p) -> str:
+    return f"{int(p):+d}" if p is not None else "—"
+
+
+def _last5(recent: pl.DataFrame | None, pid: str, stat: str) -> list[tuple[str, float]]:
+    if recent is None or stat not in recent.columns:
+        return []
+    g = recent.filter(pl.col("player_id") == pid).sort("season", "week").tail(5)
+    return [(f"{s} wk{w}", float(v)) for s, w, v in g.select("season", "week", stat).iter_rows() if v is not None]
+
+
+def _hits(games, side: str, line: float) -> str:
+    if not games:
+        return "—"
+    n = sum((v > line) if side == "Over" else (v < line) for _, v in games)
+    return f"{n}/{len(games)}"
+
+
+def pick_table(p: pl.DataFrame, recent) -> pl.DataFrame:
+    rows = []
+    for r in p.iter_rows(named=True):
+        games = _last5(recent, r["player_id"], r["stat"])
+        rows.append({
+            "Tier": TIER_LABEL[r["tier"]], "Player": r["player_name"], "Pos": r["fantasy_pos"],
+            "Game": f"{r['team']} v {r['opponent']}",
+            "Pick": f"{r['side']} {r['line']:g} {STAT_SHORT.get(r['stat'], r['stat'])}",
+            "Best price": f"{r['book']} {_price(r['price'])}", "Model": r["model_proj"],
+            "Book %": r["book_p"] * 100, "Model %": r["model_p"] * 100, "Edge": r["edge"] * 100,
+            "Last 5": _hits(games, r["side"], r["line"]), "Other book": r["other_books"] or "—",
+            "_tier": r["tier"]})
+    return pl.DataFrame(rows, infer_schema_length=None)
+
+
+def style_picks(df: pl.DataFrame):
+    pdf = df.to_pandas()
+    tiers = pdf.pop("_tier")
+
+    def row_style(row):
+        bg, fg = TIER_STYLE[tiers[row.name]]
+        if not bg:
+            return [""] * len(row)
+        base = f"background-color: {bg}; color: {fg}"
+        return [base + ("; font-weight: 600" if c in ("Tier", "Pick") else "") for c in row.index]
+    return pdf.style.apply(row_style, axis=1)
+
+
+def pick_cards(p: pl.DataFrame) -> None:
+    top = p.filter(pl.col("tier").is_in(["Strong", "Lean"])).sort("edge", descending=True).head(4)
+    if top.is_empty():
+        return
+    st.markdown("**Biggest edges**")
+    cols = st.columns(4)
+    for col, r in zip(cols, top.iter_rows(named=True)):
+        bg, fg = TIER_STYLE[r["tier"]]
+        col.markdown(
+            f"""<div style="border-left:5px solid {fg};background:{bg};color:{fg};border-radius:6px;
+            padding:10px 12px;margin-bottom:8px;line-height:1.35">
+            <div style="font-size:0.75rem;font-weight:600;letter-spacing:.03em">{TIER_LABEL[r['tier']].upper()}</div>
+            <div style="font-size:1.05rem;font-weight:700;color:#1b1b1b">{r['player_name']}</div>
+            <div style="font-size:0.8rem;color:#444">{r['fantasy_pos']} · {r['team']} v {r['opponent']}</div>
+            <div style="font-size:1rem;font-weight:600;margin-top:6px">{r['side']} {r['line']:g}
+            {stat_label(r['stat'])}</div>
+            <div style="font-size:0.8rem;color:#333">{r['book']} {_price(r['price'])} · model {r['model_p']:.0%}
+            vs book {r['book_p']:.0%} · <b>+{r['edge'] * 100:.0f} pts</b></div></div>""",
+            unsafe_allow_html=True)
+
+
+def stat_label(stat: str) -> str:
+    return STAT_LABELS.get(stat, stat).lower().replace("tds", "TDs")
+
+
+def prop_detail(r: dict, log_row: dict | None, recent, resid, gaps: list[dict]) -> None:
+    """Where the edge comes from, for one pick. gaps: this player's props whose line and projection
+    disagree about his role (what triggers Check news)."""
+    from src.eval.uncertainty import quantiles
+    stat, side, line = r["stat"], r["side"], r["line"]
+    label = stat_label(stat)
+    bg, fg = TIER_STYLE[r["tier"]]
+    st.markdown(f"#### {r['player_name']}: {side} {line:g} {label}  "
+                f"<span style='background:{bg or '#eee'};color:{fg or '#444'};padding:2px 8px;border-radius:10px;"
+                f"font-size:0.8rem'>{TIER_LABEL[r['tier']]}</span>", unsafe_allow_html=True)
+    news = r["tier"] == "Check news"
+    if news:
+        why = "; ".join(f"{stat_label(g['stat'])}: model {g['model_proj']:.1f} vs line {g['line']:g}" for g in gaps)
+        st.warning("The book and the model disagree about this player's role, not just this game"
+                   + (f" ({why})" if why else "") + ". That usually means news the model hasn't seen yet: a new "
+                   "starter, a demotion, an injury or a snap limit. Every prop of his is flagged, because the same "
+                   "news drives all of them. Check the news before reading anything into these edges; the book is "
+                   "usually right.")
+
+    k = st.columns(4)
+    k[0].metric("Book chance", f"{r['book_p']:.0%}", help=f"{r['book']}: {side.lower()} {_price(r['price'])}, "
+                "vig removed using both sides' prices")
+    k[1].metric("Model chance", f"{r['model_p']:.0%}")
+    k[2].metric("Edge", f"+{r['edge'] * 100:.0f} pts")
+    k[3].metric("Value at this price", "—" if news else f"{r['ev']:+.0f} per $100",
+                help="Expected profit per $100 if the model's chance is right. It includes the vig, "
+                     "so a small edge can still be negative.")
+
+    games = _last5(recent, r["player_id"], stat)
+    left, right = st.columns([3, 2])
+    with left:
+        q = quantiles(resid, r["fantasy_pos"], stat, r["model_proj"], [10, 25, 50, 75, 90]) if resid is not None else None
+        fig = style(go.Figure(), 250)   # style first: it sets line widths on existing traces
+        if q:
+            fig.add_trace(go.Scatter(x=[q[0], q[4]], y=[1, 1], mode="lines",
+                                     line=dict(color="#bcd7f6", width=16), name="80% of outcomes",
+                                     hovertemplate="10th–90th percentile: %{x:.1f}<extra></extra>"))
+            fig.add_trace(go.Scatter(x=[q[1], q[3]], y=[1, 1], mode="lines",
+                                     line=dict(color="#6fa8ea", width=16), name="Middle half",
+                                     hovertemplate="25th–75th percentile: %{x:.1f}<extra></extra>"))
+        fig.add_trace(go.Scatter(x=[r["model_proj"]], y=[1], mode="markers", name="Model projection",
+                                 marker=dict(symbol="diamond", size=14, color=UP, line=dict(color="white", width=2)),
+                                 hovertemplate="Model projection: %{x:.1f}<extra></extra>"))
+        if games:
+            over = [v > line for _, v in games]
+            # stack games with close values instead of drawing them (and their labels) on top of each other
+            width = 0.05 * max([line, r["model_proj"], *(q or []), *(v for _, v in games), 1])
+            ys, placed = [], []
+            for _, v in games:
+                level = sum(abs(v - x) < width for x in placed)
+                ys.append(0.13 * level)
+                placed.append(v)
+            fig.add_trace(go.Scatter(
+                x=[v for _, v in games], y=ys, mode="markers+text", name="Last 5 games",
+                text=[w.split(" ")[1] for w, _ in games], textposition="middle right", textfont=dict(size=10),
+                marker=dict(size=12, color=["#008a17" if o else NEUTRAL for o in over],
+                            line=dict(color="white", width=2)),
+                customdata=[w for w, _ in games], hovertemplate="%{customdata}: %{x:.0f}<extra></extra>"))
+        fig.add_vline(x=line, line=dict(color="#1b1b1b", dash="dash", width=2),
+                      annotation_text=f"Line {line:g}", annotation_position="top")
+        fig.update_layout(title=f"{STAT_LABELS.get(stat, stat)}: the line against the model's range and recent games",
+                          showlegend=False, yaxis=dict(tickvals=[0, 1], ticktext=["Last 5 games", "Model range"],
+                                                       range=[-0.35, 1.45], showgrid=False, zeroline=False),
+                          xaxis_title=STAT_LABELS.get(stat, stat))
+        xs = [line, r["model_proj"]] + (q or []) + [v for _, v in games]
+        pad = 0.06 * max(max(xs), 1)
+        fig.update_xaxes(range=[min(0, min(xs)) - pad, max(xs) + pad])
+        st.plotly_chart(fig, width="stretch")
+        st.caption("Bars: where the model expects the result to land (light: 80% of outcomes, dark: the middle half), "
+                   "from its own past misses at this projection. Dots: his last 5 games, green when over the line. "
+                   "Dashed line: the book's line.")
+    with right:
+        st.markdown("**Where the edge comes from**")
+        side_word = "over" if side == "Over" else "under"
+        bits = [
+            f"**The book:** {r['book']} prices the {side_word} at {_price(r['price'])}. With the vig removed "
+            f"(using both sides' prices), that's a **{r['book_p']:.0%}** chance.",
+            f"**The model:** it projects **{r['model_proj']:.1f}** {label}. In past games where it projected about "
+            f"that much, the result finished {side_word} {line:g} about **{r['model_p']:.0%}** of the time"
+            + (f" (after taking out its average lean on {label} this week, {r['lean_adj'] * 100:+.0f} pts on the over)"
+               if abs(r.get("lean_adj") or 0) >= 0.005 else "") + ".",
+            f"**Edge:** {r['model_p']:.0%} − {r['book_p']:.0%} = **+{r['edge'] * 100:.0f} pts**. "
+            + ("Not trustworthy here: the model is probably missing news about his role." if news else
+               f"At {_price(r['price'])}, that's {r['ev']:+.0f} per $100 if the model is right."),
+        ]
+        if games:
+            bits.append(f"**Recent games:** {_hits(games, side, line)} of his last {len(games)} finished {side_word} "
+                        f"{line:g} ({', '.join(f'{v:.0f}' for _, v in games)}).")
+        if log_row:
+            ctx = []
+            if log_row.get("dvp_fp_rank") is not None:
+                ctx.append(f"{matchup_label(log_row['dvp_fp_rank'])} matchup vs {log_row['opponent']}")
+            if log_row.get("implied_total") is not None:
+                ctx.append(f"team implied for {log_row['implied_total']:.1f} pts")
+            if log_row.get("injury_status"):
+                ctx.append(f"listed {log_row['injury_status']}")
+            drivers = sorted(((g, log_row.get(f"why_{g}")) for g in WHY_GROUPS
+                              if g not in ("Recent form", "Role & usage") and log_row.get(f"why_{g}") is not None),
+                             key=lambda x: abs(x[1]), reverse=True)[:3]
+            vstat = VOLUME.get(r["fantasy_pos"], (None, "volume"))[1].lower()
+            if drivers:
+                ctx.append(f"biggest context effects on his {vstat}: "
+                           + ", ".join(f"{g.lower()} {v:+.0%}" for g, v in drivers))
+            if ctx:
+                bits.append("**Context:** " + "; ".join(ctx) + ".")
+        st.markdown("\n".join(f"- {b}" for b in bits))
+        if r["other_books"]:
+            st.caption(f"Other book: {r['other_books']}.")
+
+
 def tab_lines() -> None:
+    from src.predict.lines import LEAN_EDGE, STRONG_EDGE, picks
     stems = week_logs()
     if not stems:
         st.info("No projection logs yet. Run `make predict`.")
         return
-    stem = st.selectbox("Week", stems, format_func=week_label, key="ln_week")
+    top = st.columns([1, 3])
+    stem = top[0].selectbox("Week", stems, format_func=week_label, key="ln_week")
     lines = load_lines(stem)
     if lines is None:
         st.info(
@@ -420,35 +633,95 @@ def tab_lines() -> None:
             "3. Re-run `make lines` closer to kickoff for sharper lines, then refresh this page.\n\n"
             "Lines are stored locally in `data/raw/odds_props/` and aren't committed to the repo.")
         return
-    st.caption("DraftKings and FanDuel player props (latest pull before each game) next to the context model. "
-               "Book P(over) has the vig removed. Model P(over) comes from the model's own past misses. "
-               "Treat edges as a research signal, not betting advice: books are hard to beat, and this comparison "
-               "is graded going forward in Live results.")
-    c1, c2, c3 = st.columns([2, 1, 1])
-    stats = sorted(lines["stat"].unique())
-    stat_sel = c1.multiselect("Stats", stats, default=stats, format_func=lambda s: STAT_LABELS.get(s, s))
-    books = sorted(lines["book"].unique())
-    book_sel = c2.multiselect("Books", books, default=books)
-    min_edge = c3.slider("Min |edge|", 0.0, 0.2, 0.0, 0.01, format="%.2f")
-    d = lines.filter(pl.col("stat").is_in(stat_sel) & pl.col("book").is_in(book_sel)
-                     & (pl.col("edge").abs().fill_null(0) >= min_edge)).sort(pl.col("edge").abs(), descending=True,
-                                                                              nulls_last=True)
-    k1, k2, k3 = st.columns(3)
-    k1.metric("Props", f"{d.height:,}")
-    k2.metric("Model above the line", f"{(d['diff'] > 0).mean():.0%}" if d.height else "—")
-    k3.metric("Median |model − line|", f"{d['diff'].abs().median():.1f}" if d.height else "—")
-    st.dataframe(lines_table(d).to_pandas(), hide_index=True, width="stretch", column_config=LINE_COLS, height=480)
-    if d.height:
-        s = st.selectbox("Projection vs line for", stat_sel, format_func=lambda x: STAT_LABELS.get(x, x))
-        p = d.filter(pl.col("stat") == s)
-        fig = px.scatter(p.to_pandas(), x="line", y="model_proj", color="fantasy_pos", hover_name="player_name",
-                         hover_data={"book": True, "edge": ":+.1%"}, color_discrete_map=POS_COLORS,
-                         category_orders={"fantasy_pos": POSITIONS},
-                         labels={"line": "Sportsbook line", "model_proj": "Model projection", "fantasy_pos": "Position"},
-                         title=f"{STAT_LABELS.get(s, s)}: model projection vs sportsbook line (dotted: equal)")
-        hi = float(max(p["line"].max(), p["model_proj"].max()))
-        fig.add_shape(type="line", x0=0, y0=0, x1=hi, y1=hi, line=dict(color=NEUTRAL, dash="dot", width=1))
-        st.plotly_chart(style(fig, 440), width="stretch")
+    top[1].caption(
+        f"DraftKings and FanDuel player props (latest pull before each game) against the context model. "
+        f"**Green rows** are where the model's chance beats the book's by at least {LEAN_EDGE * 100:.0f} pts "
+        f"(Lean) or {STRONG_EDGE * 100:.0f} pts (Strong) and the price still pays. **Amber rows** are role "
+        f"disagreements to check against the news. Click a row to see where its edge comes from.")
+
+    with st.expander("How the edge is calculated"):
+        st.markdown(
+            "1. **Book chance.** Each prop has an over and an under price. Converting both to probabilities gives "
+            "more than 100%; the extra is the book's cut (the vig). Scaling them to add up to 100% gives the book's "
+            "fair chance.\n"
+            "2. **Model chance.** The context model projects the stat. Its backtest misses at that projection "
+            "level (2019 onward, never seeing the game it predicts) give a full range of outcomes, and from that the "
+            "chance of finishing over or under the line.\n"
+            "3. **Lean adjustment.** Across a whole slate the model leans under on most stats against the books. "
+            "A lean that uniform is an offset, not hundreds of separate edges, so its median for each stat is taken "
+            "out first.\n"
+            "4. **Edge** = model chance − book chance for the side the model favors, using the book with the better "
+            "price. **Value** is the expected profit per $100 at that price if the model's chance is right; "
+            "it includes the vig.\n"
+            "5. **Check news.** When the line and the projection are far apart on a volume or yardage stat (for "
+            "example a line of 27.5 pass attempts against a projection of 15), the book knows something about the "
+            "player's role that the model doesn't. All of that player's props are flagged instead of shown as edges.\n\n"
+            "**Caveats:** the tier cut-offs are judgment calls set on the first week of lines, not fitted; there's "
+            "no history of props to test them against yet. Books are hard to beat, so treat this as research, not "
+            "betting advice. `make score` grades every pick after the games (Live results tab), and that record is "
+            "how to tell whether the edges are real.")
+
+    f1 = st.columns(3)
+    f2 = st.columns(3)
+    teams = sorted(set(lines["team"].drop_nulls()))
+    team = f1[0].selectbox("Team", ["All teams"] + teams, key="ln_team")
+    pos = f1[1].selectbox("Position", ["All positions"] + POSITIONS, key="ln_pos")
+    pool = lines
+    if team != "All teams":
+        pool = pool.filter(pl.col("team") == team)
+    if pos != "All positions":
+        pool = pool.filter(pl.col("fantasy_pos") == pos)
+    players = sorted(set(pool["player_name"].drop_nulls()))
+    player = f1[2].selectbox("Player", ["All players"] + players, key="ln_player")
+    stats = [s for s in STAT_LABELS if s in set(pool["stat"])]
+    stat = f2[0].selectbox("Stat", ["All stats"] + stats, key="ln_stat",
+                           format_func=lambda s: STAT_LABELS.get(s, s))
+    books = sorted(set(lines["book"]))
+    book = f2[1].selectbox("Book", ["Best of both"] + books, key="ln_book",
+                           help="Best of both: for each prop, the book with the better line or price for the side "
+                                "the model favors")
+    show = f2[2].selectbox("Show", list(SHOW), key="ln_show")
+
+    if book != "Best of both":
+        pool = pool.filter(pl.col("book") == book)
+    # The lean adjustment is computed over the whole slate (per stat), before team/player filters.
+    allp = picks(lines if book == "Best of both" else lines.filter(pl.col("book") == book))
+    p = allp.join(pool.select("player_id", "stat").unique(), on=["player_id", "stat"], how="semi")
+    if player != "All players":
+        p = p.filter(pl.col("player_name") == player)
+    if stat != "All stats":
+        p = p.filter(pl.col("stat") == stat)
+    counts = dict(p["tier"].value_counts().iter_rows()) if p.height else {}
+    if SHOW[show]:
+        p = p.filter(pl.col("tier").is_in(SHOW[show]))
+
+    k = st.columns(4)
+    k[0].metric("Props", f"{sum(counts.values()):,}")
+    k[1].metric("●● Strong", counts.get("Strong", 0), help=f"Edge ≥ {STRONG_EDGE * 100:.0f} pts and the price pays")
+    k[2].metric("● Lean", counts.get("Lean", 0), help=f"Edge ≥ {LEAN_EDGE * 100:.0f} pts and the price pays")
+    k[3].metric("⚠ Check news", counts.get("Check news", 0), help="Book and model disagree about the player's role")
+
+    if p.is_empty():
+        st.info("No props match these filters.")
+        return
+    if player == "All players":
+        pick_cards(p)
+
+    recent = load_context(stem, "recent")
+    table = pick_table(p, recent)
+    event = st.dataframe(style_picks(table), hide_index=True, width="stretch", column_config=PICK_COLS,
+                         height=min(38 + 35 * table.height, 520), on_select="rerun", selection_mode="single-row",
+                         key=f"ln_table_{stem}_{team}_{pos}_{player}_{stat}_{book}_{show}")
+    rows = event.selection.rows if event is not None else []
+    i = rows[0] if rows else 0
+    if not rows:
+        st.caption("Showing the top row. Click any row to see its breakdown.")
+    r = p.row(i, named=True)
+    log = load_week(stem)
+    lr = log.filter((pl.col("model") == CHALLENGER) & (pl.col("player_id") == r["player_id"]))
+    st.divider()
+    gaps = allp.filter((pl.col("player_id") == r["player_id"]) & pl.col("role_gap")).to_dicts()
+    prop_detail(r, lr.row(0, named=True) if lr.height else None, recent, load_report("residuals_half_ppr"), gaps)
 
 
 # ---------------------------------------------------------------- 4. Model evaluation

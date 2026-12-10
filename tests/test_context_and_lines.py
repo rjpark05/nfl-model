@@ -190,3 +190,60 @@ def test_rejected_cached_key_is_dropped_and_reprompted_once(tmp_path, monkeypatc
     monkeypatch.setattr(odds, "prompt_key", lambda: "stale")    # a typed key that's rejected stops
     with pytest.raises(odds.MissingKey):
         odds._events()
+
+
+# --- sportsbook picks -----------------------------------------------------------------------------
+from src.predict.lines import picks
+
+
+def _cmp_rows(rows):
+    base = dict(fantasy_pos="WR", team="NYJ", opponent="DEN", injury_status=None, diff=0.0, edge=0.0,
+                commence_time=None)
+    return pl.DataFrame([{**base, **r} for r in rows])
+
+
+def test_picks_side_best_book_ev_and_lean_adjustment():
+    rows = [  # player A: model likes the over; FanDuel has the better price for it
+        dict(player_id="A", player_name="A", stat="receiving_yards", book="DraftKings", line=50.5, over_price=-120,
+             under_price=100, book_p_over=0.53, model_proj=70.0, model_p_over=0.70),
+        dict(player_id="A", player_name="A", stat="receiving_yards", book="FanDuel", line=50.5, over_price=-105,
+             under_price=-115, book_p_over=0.50, model_proj=70.0, model_p_over=0.70),
+        # three more players set the slate's median lean for the stat at -0.05
+        *[dict(player_id=x, player_name=x, stat="receiving_yards", book="FanDuel", line=40.5, over_price=-110,
+               under_price=-110, book_p_over=0.50, model_proj=40.0, model_p_over=0.45) for x in "BCD"],
+    ]
+    p = picks(_cmp_rows(rows))
+    a = p.filter(pl.col("player_id") == "A").row(0, named=True)
+    assert a["side"] == "Over" and a["book"] == "FanDuel" and a["n_books"] == 2
+    assert abs(a["lean_adj"] - (-0.05)) < 1e-9          # median of 0.17, 0.20, -0.05, -0.05, -0.05
+    assert abs(a["model_p"] - 0.75) < 1e-9 and abs(a["edge"] - 0.25) < 1e-9
+    assert abs(a["ev"] - 100 * (0.75 * 100 / 105 - 0.25)) < 1e-6
+    assert "DraftKings 50.5 (-120)" in a["other_books"]
+    assert a["tier"] == "Strong"                          # 25 pts, under 80%, no role gap (70 / 50.5 < 2)
+    b = p.filter(pl.col("player_id") == "B").row(0, named=True)
+    assert b["tier"] == "Pass" and abs(b["edge"]) < 1e-9  # after the adjustment B agrees with the book
+
+
+def test_role_gap_flags_every_prop_of_that_player():
+    rows = [
+        dict(player_id="Q", player_name="Q", stat="attempts", book="DraftKings", line=30.5, over_price=-110,
+             under_price=-110, book_p_over=0.5, model_proj=15.0, model_p_over=0.2),
+        dict(player_id="Q", player_name="Q", stat="passing_tds", book="DraftKings", line=0.5, over_price=-200,
+             under_price=160, book_p_over=0.64, model_proj=0.45, model_p_over=0.40),
+        dict(player_id="R", player_name="R", stat="attempts", book="DraftKings", line=30.5, over_price=-110,
+             under_price=-110, book_p_over=0.5, model_proj=33.0, model_p_over=0.6),
+    ]
+    p = picks(_cmp_rows(rows))
+    tiers = dict(zip(p["player_id"] + ":" + p["stat"], p["tier"]))
+    assert tiers["Q:attempts"] == "Check news" and tiers["Q:passing_tds"] == "Check news"
+    assert tiers["R:attempts"] != "Check news"
+
+
+def test_score_picks_won_push_and_profit():
+    from src.predict.lines import score_picks
+    pk = pl.DataFrame({"player_id": ["A", "B", "C"], "stat": ["receptions"] * 3, "side": ["Over", "Under", "Over"],
+                       "line": [4.5, 4.5, 4.0], "price": [120, -110, -110]})
+    actual = pl.DataFrame({"player_id": ["A", "B", "C"], "receptions": [6.0, 6.0, 4.0]})
+    g = score_picks(pk, actual).sort("player_id")
+    assert g["won"].to_list() == [True, False, None]
+    assert g["profit"].to_list() == [120.0, -100.0, 0.0]

@@ -74,7 +74,7 @@ def ecr_section(rows: pl.DataFrame) -> str:
 def score_props(season: int, week: int, rows: pl.DataFrame) -> None:
     """Grade archived sportsbook props and the model's projections of the same stats."""
     from src.ingest.odds import load_props
-    from src.predict.lines import compare, score_lines
+    from src.predict.lines import TIER_ORDER, compare, picks, score_lines, score_picks
     from src.config import PROCESSED
     from src.scoring import STATS
     props = load_props(season, week)
@@ -85,11 +85,25 @@ def score_props(season: int, week: int, rows: pl.DataFrame) -> None:
     logged = rows.filter(pl.col("model") == "gbm_context")
     played = rows.filter(~pl.col("did_not_play") & (pl.col("model") == "gbm_context"))
     actual = played.select("player_id", *[pl.col(f"actual__{s}").alias(s) for s in STATS])
-    graded = score_lines(compare(logged, props, resid, "gbm_context"), actual)
+    cmp = compare(logged, props, resid, "gbm_context")
+    graded = score_lines(cmp, actual)
     d = PROCESSED / "lines_scored"
     d.mkdir(parents=True, exist_ok=True)
     graded.write_parquet(d / f"{season}_wk{week:02d}.parquet")
     allg = pl.concat([pl.read_parquet(f) for f in sorted(d.glob("*.parquet"))], how="diagonal_relaxed")
+    # the dashboard's picks (one per player and stat, best book, tiered), graded at their prices
+    dp = PROCESSED / "picks_scored"
+    dp.mkdir(parents=True, exist_ok=True)
+    score_picks(picks(cmp), actual).with_columns(pl.lit(season).alias("season"), pl.lit(week).alias("week")) \
+        .write_parquet(dp / f"{season}_wk{week:02d}.parquet")
+    allp = pl.concat([pl.read_parquet(f) for f in sorted(dp.glob("*.parquet"))], how="diagonal_relaxed")
+    tiers = (allp.group_by("tier").agg(
+        pl.len().alias("picks"), pl.col("won").sum().alias("won"),
+        pl.col("won").mean().round(3).alias("win_rate"),
+        pl.col("profit").sum().round(0).alias("profit_per_100_staked_each"),
+        (pl.col("profit").mean()).round(1).alias("avg_profit_per_100"),
+    ).with_columns(pl.col("tier").replace_strict({t: i for i, t in enumerate(TIER_ORDER)}).alias("_o"))
+        .sort("_o").drop("_o"))
 
     def summary(df, by):
         return df.group_by(by).agg(
@@ -104,6 +118,10 @@ def score_props(season: int, week: int, rows: pl.DataFrame) -> None:
         "Lines are the last DraftKings / FanDuel pull before each game. `book_line_mae` treats the line as a "
         "projection. `model_lean_hit_rate` is how often the actual result landed on the side of the line the model "
         "leaned to (50% is a coin flip; about 52.4% breaks even at -110). Pushes are excluded.\n\n"
+        "## Dashboard picks by tier\n\nOne pick per player and stat (the side the model favors, at the better "
+        "book), graded at its price, $100 each. If Strong and Lean don't beat Pass over a few weeks, the edges "
+        "aren't real. Pushes count as no result.\n\n"
+        f"{md_table(tiers)}\n\n"
         f"## By stat\n\n{md_table(summary(allg, ['stat']))}\n\n## By book\n\n{md_table(summary(allg, ['book']))}\n")
     print("props graded:", graded.height)
 

@@ -81,3 +81,93 @@ def score_lines(cmp: pl.DataFrame, actual: pl.DataFrame) -> pl.DataFrame:
         pl.when(pl.col("actual") == pl.col("line")).then(None)
         .otherwise((pl.col("diff") > 0) == (pl.col("actual") > pl.col("line"))).alias("lean_correct"),
     )
+
+
+# ---------------------------------------------------------------- one pick per prop, with a tier
+# Thresholds are judgment calls, not fitted: there's no history of props to tune them on yet, and the
+# model's chances have never been calibrated against books. They're set so Strong is roughly the top
+# 5% of disagreements and Lean the next ~15% (week 14 of 2026, the first pull). make score grades every
+# pick going forward (Live results), which is how they get checked.
+STRONG_EDGE, LEAN_EDGE = 0.20, 0.12
+NEWS_P = 0.80   # model this sure against a book line usually means news it hasn't seen
+TIER_ORDER = ["Strong", "Lean", "Check news", "Pass"]
+# Role check: when the book's line and the model's projection are this far apart on a volume or
+# yardage stat, they disagree about the player's role (new starter, demotion, injury), not about a
+# normal game. Every prop of that player is flagged, since the same news drives all of them.
+# stat -> (min line to apply, low ratio, high ratio) for model projection / line
+ROLE_GAP = {"attempts": (10, 0.7, 1.43), "carries": (5, 0.7, 1.43), "receptions": (2.5, 0.6, 1.67),
+            "passing_yards": (50, 0.6, 1.67), "rushing_yards": (5, 0.5, 2.0), "receiving_yards": (5, 0.5, 2.0)}
+
+
+def role_gap() -> pl.Expr:
+    """True where projection / line falls outside the ROLE_GAP band for that stat."""
+    expr = pl.lit(False)
+    for stat, (min_line, lo, hi) in ROLE_GAP.items():
+        r = pl.col("model_proj") / pl.col("line")
+        expr = expr | ((pl.col("stat") == stat) & (pl.col("line") >= min_line) & ((r < lo) | (r > hi)))
+    return expr
+
+
+def payout(price: pl.Expr) -> pl.Expr:
+    """Profit per 1 staked at American odds."""
+    return pl.when(price > 0).then(price / 100).otherwise(100 / -price)
+
+
+def picks(cmp: pl.DataFrame) -> pl.DataFrame:
+    """One row per (player, stat): the side the model favors and the best book for it.
+
+    lean_adj  the model's median (model P(over) - book P(over)) for that stat across the slate. The
+              model leans under on most stats against the books; a lean that uniform is an offset,
+              not hundreds of separate edges, so it's taken out first.
+    side      Over / Under: where the adjusted model chance beats the books' average no-vig chance
+    model_p   adjusted model chance of that side;  book_p: that book's no-vig chance of it
+    edge      model_p - book_p (percentage points; >= 0 at the books' average)
+    ev        expected profit per $100 at the book's actual price if model_p is right (vig included)
+    news      the player has a role gap on any prop (see ROLE_GAP), or model_p >= 80%
+    tier      Check news (news), Strong (edge >= 20 pts, ev > 0), Lean (>= 12 pts, ev > 0), Pass
+    """
+    if cmp.is_empty():
+        return cmp.with_columns(*(pl.lit(None).alias(c) for c in
+                                  ("side", "model_p", "book_p", "price", "ev", "tier", "n_books", "other_books")))
+    key = ["player_id", "stat"]
+    d = cmp.filter(pl.col("model_p_over").is_not_null()).with_columns(
+        pl.col("book_p_over").mean().over(key).alias("_cons"),
+        (pl.col("model_p_over") - pl.col("book_p_over")).median().over("stat").alias("lean_adj"))
+    d = d.with_columns((pl.col("model_p_over") - pl.col("lean_adj")).clip(0.01, 0.99).alias("model_p_over_adj"))
+    d = d.with_columns(pl.when(pl.col("model_p_over_adj") >= pl.col("_cons")).then(pl.lit("Over"))
+                       .otherwise(pl.lit("Under")).alias("side"))
+    over = pl.col("side") == "Over"
+    d = d.with_columns(
+        pl.when(over).then(pl.col("model_p_over_adj")).otherwise(1 - pl.col("model_p_over_adj")).alias("model_p"),
+        pl.when(over).then(pl.col("book_p_over")).otherwise(1 - pl.col("book_p_over")).alias("book_p"),
+        pl.when(over).then(pl.col("over_price")).otherwise(pl.col("under_price")).alias("price"),
+    ).filter(pl.col("price").is_not_null())
+    d = d.with_columns((pl.col("model_p") - pl.col("book_p")).alias("edge"),
+                       (100 * (pl.col("model_p") * payout(pl.col("price")) - (1 - pl.col("model_p")))).alias("ev"),
+                       (pl.col("book") + " " + pl.col("line").cast(pl.Utf8) + " ("
+                        + pl.when(pl.col("price") > 0).then(pl.lit("+")).otherwise(pl.lit(""))
+                        + pl.col("price").cast(pl.Utf8) + ")").alias("_desc"))
+    best = d.sort(["ev", "book"], descending=[True, False]).group_by(key, maintain_order=True).agg(
+        pl.all().first(), pl.col("_desc").slice(1).str.join(", ").alias("other_books"), pl.len().alias("n_books"))
+    best = best.with_columns(role_gap().alias("role_gap")).with_columns(
+        (pl.col("role_gap").any().over("player_id") | (pl.col("model_p") >= NEWS_P)).alias("news"))
+    tier = (pl.when(pl.col("news")).then(pl.lit("Check news"))
+            .when((pl.col("edge") >= STRONG_EDGE) & (pl.col("ev") > 0)).then(pl.lit("Strong"))
+            .when((pl.col("edge") >= LEAN_EDGE) & (pl.col("ev") > 0)).then(pl.lit("Lean"))
+            .otherwise(pl.lit("Pass")))
+    return (best.with_columns(tier.alias("tier"))
+            .with_columns(pl.col("tier").replace_strict({t: i for i, t in enumerate(TIER_ORDER)}).alias("_t"))
+            .sort(["_t", "ev"], descending=[False, True]).drop("_t", "_cons", "_desc"))
+
+
+def score_picks(pk: pl.DataFrame, actual: pl.DataFrame) -> pl.DataFrame:
+    """pk: picks() output; actual: player_id + one column per stat. Adds actual, won (None on a push)
+    and profit for a $100 stake at the pick's price (0 on a push)."""
+    a = actual.unpivot(index="player_id", variable_name="stat", value_name="actual")
+    j = pk.join(a, on=["player_id", "stat"], how="inner")
+    won = (pl.when(pl.col("actual") == pl.col("line")).then(None)
+           .when(pl.col("side") == "Over").then(pl.col("actual") > pl.col("line"))
+           .otherwise(pl.col("actual") < pl.col("line")))
+    return j.with_columns(won.alias("won")).with_columns(
+        pl.when(pl.col("won").is_null()).then(0.0)
+        .when(pl.col("won")).then(100 * payout(pl.col("price"))).otherwise(-100.0).alias("profit"))

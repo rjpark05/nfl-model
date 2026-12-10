@@ -129,6 +129,24 @@ TDs and attempts; rushing yards and attempts; receptions and receiving yards. Pr
 3. Run `make lines` again closer to kickoff for sharper lines; the latest pull
    before each game is the one compared and graded.
 
+**Reading the tab.** Filter by team, position, player, stat, book and tier. Each prop shows the side the
+model favors at the better of the two books. Rows are grouped and colored by tier:
+
+| Tier | Rule | Color |
+|---|---|---|
+| ●● Strong | model chance − book chance ≥ 20 pts, and the price still pays | green |
+| ● Lean | ≥ 12 pts, and the price still pays | light green |
+| ⚠ Check news | the line and the projection disagree about the player's role (e.g. 27.5 pass attempts vs a projection of 15), or the model is ≥ 80% sure | amber |
+| Pass | everything else | none |
+
+Click a row to see where its edge comes from: the book's no-vig chance, the model's chance from its own past
+misses, the line drawn against the model's range of outcomes and the player's last 5 games, and the
+context behind the projection. Before comparing, the model's average lean on each stat across the slate is
+taken out (it leans under on most stats against the books; a lean that uniform is an offset, not hundreds
+of separate edges). The cut-offs are judgment calls set on the first week of lines, not fitted; `make score`
+grades every pick after the games, and that record is how to tell whether the edges are real. Research,
+not betting advice.
+
 Props are stored in `data/raw/odds_props/` and are not committed (check The Odds API's terms before
 publishing their data). Historical props aren't on the free plan, so the comparison starts from your
 first pull. `make score` grades it afterward: the line's error vs the model's error, and how often the

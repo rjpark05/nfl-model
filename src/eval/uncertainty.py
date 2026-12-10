@@ -74,3 +74,11 @@ def prob_over(table: pl.DataFrame, pos: str, stat: str, pred: float, line: float
         return None
     # each stored percentile stands for 1% of outcomes; interpolate for a smooth answer
     return float(1 - np.interp(line - pred, r, PCTS / 100, left=0.0, right=1.0))
+
+
+def quantiles(table: pl.DataFrame, pos: str, stat: str, pred: float, pcts) -> list[float] | None:
+    """Outcomes at the given percentiles (1-99) for a projection of `pred`, floored at 0."""
+    r = _bin_resids(table, pos, stat, pred)
+    if r is None or pred is None:
+        return None
+    return [max(0.0, float(pred + np.interp(p, PCTS, r))) for p in pcts]
