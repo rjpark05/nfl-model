@@ -12,6 +12,7 @@ import logging
 import polars as pl
 
 from src.features.asof import key_expr, week_key
+from src.features.context import ContextData, context_features
 from src.features.data import regular_season_weeks
 from src.features.player_averages import player_features
 from src.models.base import StatModel
@@ -22,14 +23,21 @@ log = logging.getLogger(__name__)
 ID_COLS = ["season", "week", "player_id", "player_name", "fantasy_pos", "team", "opponent"]
 
 
-def make_dataset(pg: pl.DataFrame, targets: list[tuple[int, int]], fmt: str = DEFAULT_FORMAT) -> pl.DataFrame:
+def make_dataset(pg: pl.DataFrame, targets: list[tuple[int, int]], fmt: str = DEFAULT_FORMAT,
+                 ctx: ContextData | None = None) -> pl.DataFrame:
     """Point-in-time features joined to what actually happened in the target week
-    (columns actual__<stat> and actual)."""
+    (columns actual__<stat> and actual). With ctx, also the context features
+    (src.features.context) that the context model uses."""
     feats = player_features(pg, targets)
-    outcomes = pg.filter(pl.col("game_type") == "REG").select(
+    t = pl.DataFrame(targets, schema=["season", "week"], orient="row").with_columns(pl.col("season", "week").cast(pl.Int32))
+    outcomes = pg.filter(pl.col("game_type") == "REG").join(t, on=["season", "week"]).select(
         *ID_COLS, *[pl.col(s).alias(f"actual__{s}") for s in STATS], pl.col(f"fp_{fmt}").alias("actual"),
     )
-    return outcomes.join(feats, on=["season", "week", "player_id"], how="inner")
+    out = outcomes.join(feats, on=["season", "week", "player_id"], how="inner")
+    if ctx is not None:
+        out = out.join(context_features(pg, out.select("season", "week", "player_id", "team", "fantasy_pos"), ctx),
+                       on=["season", "week", "player_id"], how="left")
+    return out
 
 
 def walk_forward(

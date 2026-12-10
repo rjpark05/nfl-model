@@ -17,7 +17,8 @@ SKILL_POSITIONS = ("QB", "RB", "WR", "TE")
 # Scoring formats and weights live in src/scoring.py (default: half-PPR).
 
 # Model headlined in weekly output (every model is still logged). Chosen by backtest: see reports/.
-PRIMARY_MODEL = "avg_ewm"
+# gbm_context beat avg_ewm on the 2024+ holdout (fantasy-point MAE and rank correlation, 95% CIs clear of 0).
+PRIMARY_MODEL = "gbm_context"
 
 for _p in (RAW, PROCESSED, DB_DIR, PREDICTIONS):
     _p.mkdir(parents=True, exist_ok=True)

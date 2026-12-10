@@ -11,8 +11,10 @@ team defenses, with data from 2018 to the current season. Each year's data is ad
 2. **Project stat lines, not fantasy points.** Each player gets a projected line (attempts, yards, TDs,
    carries, targets, receptions, and so on). Fantasy points are always derived from that line with
    `src/scoring.py`. The default format is **half-PPR**; standard and PPR are also stored.
-3. **Averages first.** The current models are averages of each stat (last-N, EWM, season, shrunk
-   season). Later models have to beat them in the backtest to replace them.
+3. **Averages first, then context.** The baselines are averages of each stat (last-N, EWM, season,
+   shrunk season). The context model (`gbm_context`, see below) adds matchup, trends, betting lines and
+   teammate availability. It replaced the averages as the headline model only after beating them in a
+   walk-forward backtest, including on held-out seasons.
 4. **No leakage.** Every feature for week *W* uses only data from before week *W*. All feature code goes
    through one guard (`src/features/asof.py`), and tests check it.
 5. **Honest evaluation.** Validation is walk-forward only. Models are scored with MAE, Spearman rank
@@ -43,10 +45,12 @@ in the terminal. If port 8501 is busy, add `--server.port 8502`.
 
 | Tab | Shows | Needs |
 |---|---|---|
-| Weekly projections | Top projected players and full stat lines for a logged week. Filter by model, scoring format, position, team, or player; download as CSV. | `predictions/*.parquet` (committed) |
-| Backtest | Each model's MAE, Spearman, and top-N hit rate by season, position, and week, plus per-stat bias and MAE heatmaps. | `reports/data/` (committed) |
-| Live scores | How logged projections did once the games were played. | `predictions/scored/` (created by `make score`) |
-| Player explorer | One player's projected vs. actual points, game by game, since 2019. | the full local backtest (`make backfill`, then `make backtest`) |
+| Fantasy rankings | The week's rankings by position (or FLEX): projected points with a floor-to-ceiling range, projected volume, last-5 volume trend, matchup, Vegas implied total and spread, injury status, and the FantasyPros expert rank. Players ruled Out are left out and listed separately. | `predictions/` (committed) |
+| Player outlook | One player's projection for the week: stat line, floor and ceiling, matchup and game setting, teammates out, his last 5 games next to this week's projection, and a "why" chart of what moved his projected volume. Sportsbook props too, if archived. | `predictions/` (committed) |
+| Sportsbook lines | DraftKings and FanDuel player props next to the model: line, no-vig probability of the over, model projection, model probability, edge. | `make lines` with an `ODDS_API_KEY` (local only) |
+| Model evaluation | Context model vs the averages: holdout results with confidence intervals, by season and position, by situation, calibration, what drives the projections, per-stat bias. | `reports/data/` (committed) |
+| Live results | How logged projections did once the games were played, rankings vs FantasyPros experts, and graded sportsbook lines. | `make score` |
+| Player history | One player's projected vs. actual points, game by game, since 2019. | the full local backtest (`make backfill`, then `make backtest`) |
 
 To see new results, refresh the browser tab after `make predict`, `make score`, or `make backtest`.
 If a tab doesn't update, use **⋮ → Clear cache** in the dashboard menu.
@@ -54,13 +58,37 @@ If a tab doesn't update, use **⋮ → Clear cache** in the dashboard menu.
 ## Weekly workflow
 
 ```bash
-make score      # Tue/Wed: refresh data, grade last week's log -> reports/live_scores.md
-make predict    # Thu before TNF: refresh data, log this week's projections -> predictions/
+make score            # Tue/Wed: refresh data, grade last week's log -> reports/live_scores.md
+make predict          # Thu before TNF: refresh data, log this week's projections -> predictions/
 git add predictions && git commit -m "Week N projections"   # timestamps the log
+
+make predict-refresh  # Sat/Sun, after the final injury report: re-project games that haven't started
+make lines            # optional: archive DraftKings/FanDuel props for the comparison (needs ODDS_API_KEY)
+git add predictions && git commit -m "Week N refresh"
 ```
+
+`make predict-refresh` replaces only rows for games that haven't kicked off, so Thursday's projections for
+the Thursday game stay exactly as first logged. The final injury designations (Out / Doubtful) come out
+on Friday, so refreshing on the weekend is what removes players ruled out for Sunday.
 
 Other commands: `make backfill` (first run, downloads 2018+ data, takes a while), `make update`, `make db`,
 `make backtest`, `make test`, `make dashboard`, `make new-season SEASON=2027`.
+
+## Sportsbook comparison (optional)
+
+The Sportsbook lines tab compares the model with DraftKings and FanDuel player props: passing yards,
+TDs and attempts; rushing yards and attempts; receptions and receiving yards. Props come from
+[The Odds API](https://the-odds-api.com).
+
+1. Get a free key there. The free plan has 500 credits a month; one full-week pull costs about 112.
+2. `export ODDS_API_KEY=your-key` (add it to `~/.zshrc` to keep it). Never commit the key.
+3. `make lines` before the games. Run it again closer to kickoff for sharper lines; the latest pull
+   before each game is the one compared and graded.
+
+Props are stored in `data/raw/odds_props/` and are not committed (check The Odds API's terms before
+publishing their data). Historical props aren't on the free plan, so the comparison starts from your
+first pull. `make score` grades it afterward: the line's error vs the model's error, and how often the
+actual result landed on the side of the line the model leaned to (summary in `reports/live_props.md`).
 
 ## Pipeline
 
@@ -105,14 +133,15 @@ the ff player ID map.
 ```
 src/scoring.py   the one definition of the stat line and of fantasy scoring
 src/ingest/      one idempotent function per source, plus the DuckDB build
-src/features/    as_of guard, stat averages
-src/models/      StatModel interface, average-based models
-src/eval/        walk-forward backtest, metrics
-src/predict/     weekly log and scoring
+src/features/    as_of guard, stat averages, context features (role, trend, matchup, lines, availability)
+src/models/      StatModel interface, average-based models, context model (LightGBM)
+src/eval/        walk-forward backtest, metrics, projection ranges (uncertainty.py)
+src/predict/     weekly log and scoring; sportsbook comparison (lines.py)
+src/ingest/odds.py  sportsbook props from The Odds API
 scripts/         CLI entry points (wrapped by the Makefile)
 dashboard/       Streamlit app (make dashboard)
 tests/           leakage tests, scoring and database integrity
 notebooks/       exploration only (nothing downstream depends on them)
-predictions/     weekly prediction log
+predictions/     weekly prediction log; context/ holds each week's last-5 games and ruled-out list
 reports/         backtest and live-score summaries; reports/data/ feeds the dashboard
 ```

@@ -1,12 +1,14 @@
 # Weekly workflow (in season):
 #   Tue/Wed:  make score      # grade last week's logged projections
 #   Thu a.m.: make predict    # refresh data, log this week's projections, then commit predictions/
+#   Sat/Sun:  make predict-refresh  # after the final injury report: re-project games not yet started
+#             make lines      # DraftKings/FanDuel props for comparison (needs ODDS_API_KEY)
 #   anytime:  make dashboard  # interactive charts at http://localhost:8501
 # Override with: make setup PYTHON=/path/to/python3.12
 PYTHON ?= python3.12
 PY := .venv/bin/python
 
-.PHONY: setup backfill update db predict score backtest test new-season dashboard
+.PHONY: setup backfill update db predict predict-refresh lines score backtest test new-season dashboard
 
 setup:
 	$(PYTHON) -m venv .venv && $(PY) -m pip install -r requirements.txt
@@ -18,6 +20,10 @@ db:                ## rebuild DuckDB from raw only
 	$(PY) -c "from scripts._common import setup_logging; setup_logging(); from src.ingest.build_db import build; build()"
 predict:           ## log projections for the current week (SEASON=, WEEK= to override)
 	$(PY) -m scripts.predict_week $(if $(SEASON),--season $(SEASON)) $(if $(WEEK),--week $(WEEK))
+predict-refresh:   ## re-project games that haven't kicked off (keeps rows for started games)
+	$(PY) -m scripts.predict_week --refresh $(if $(SEASON),--season $(SEASON)) $(if $(WEEK),--week $(WEEK))
+lines:             ## archive sportsbook player props for the week (needs ODDS_API_KEY)
+	$(PY) -m scripts.fetch_lines $(if $(SEASON),--season $(SEASON)) $(if $(WEEK),--week $(WEEK))
 score:             ## score last week (SEASON=, WEEK= to override)
 	$(PY) -m scripts.score_week $(if $(SEASON),--season $(SEASON)) $(if $(WEEK),--week $(WEEK))
 backtest:

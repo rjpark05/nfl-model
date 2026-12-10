@@ -1,9 +1,11 @@
 """Log projections for an upcoming week, before kickoff.
 
-    python -m scripts.predict_week [--season 2026 --week 14] [--force] [--no-update]
+    python -m scripts.predict_week [--season 2026 --week 14] [--refresh | --force] [--no-update]
 
 By default it first refreshes the current season's data (update_season), so injuries and rosters are current.
-Writes predictions/<season>_wk<WW>.parquet. Commit it before the games start.
+Writes predictions/<season>_wk<WW>.parquet and predictions/context/. Commit them before the games start.
+Run it again with --refresh after Friday's final injury report: games that haven't kicked off are
+re-projected (players ruled Out drop out), games that already started keep their original rows.
 """
 import argparse
 
@@ -12,8 +14,11 @@ import polars as pl
 
 from scripts._common import setup_logging
 from src.config import PRIMARY_MODEL, current_season
+from src.features.context import ContextData
+from src.features.data import player_games
+from src.models.gbm import ContextGBM
 from src.models.stat_averages import all_average_models
-from src.predict.weekly import build_week, write_log
+from src.predict.weekly import build_week, week_universe, write_context, write_log
 from src.scoring import DEFAULT_FORMAT
 
 
@@ -23,6 +28,8 @@ def main() -> None:
     p.add_argument("--season", type=int)
     p.add_argument("--week", type=int)
     p.add_argument("--force", action="store_true", help="overwrite an existing log")
+    p.add_argument("--refresh", action="store_true",
+                   help="update an existing log for games that haven't kicked off (keeps rows for started games)")
     p.add_argument("--no-update", action="store_true", help="skip refreshing data first")
     p.add_argument("--top", type=int, default=15, help="rows to print per position")
     a = p.parse_args()
@@ -36,8 +43,11 @@ def main() -> None:
         sources.ingest_ff_rankings_week()
         build()
 
-    df = build_week(season, week, all_average_models())
-    path = write_log(df, season, week, force=a.force)
+    pg = player_games()
+    df = build_week(season, week, [*all_average_models(), ContextGBM()], pg=pg, ctx=ContextData.load())
+    path = write_log(df, season, week, force=a.force, refresh=a.refresh)
+    _, ruled_out = week_universe(season, week, pg)
+    write_context(season, week, df, ruled_out, pg)
 
     fp = f"fp_{DEFAULT_FORMAT}"
     show = df.filter(pl.col("model") == PRIMARY_MODEL)
@@ -55,7 +65,8 @@ def main() -> None:
         print(f"\n{pos} — {season} week {week} ({PRIMARY_MODEL}, {DEFAULT_FORMAT})")
         print(t.select("player_name", "team", "opponent", "injury_status", *[pl.col(x).round(1) for x in c],
                        pl.col(fp).round(1)))
-    print(f"\nlogged {show.height} players × {df['model'].n_unique()} models to {path}")
+    print(f"\nlogged {show.height} players × {df['model'].n_unique()} models to {path}; "
+          f"{ruled_out.height} players ruled Out were left out")
 
 
 if __name__ == "__main__":
