@@ -19,6 +19,38 @@ team defenses, with data from 2018 to the current season. Each year's data is ad
    correlation within each position-week, top-N hit rate, and per-stat MAE and bias. Live projections
    are logged before kickoff and scored afterward.
 
+## Quickstart: run the dashboard
+
+The dashboard reads only files that are committed to this repo (the weekly projection logs in
+`predictions/` and the backtest summaries in `reports/data/`), so it works right after cloning.
+You don't need to download any NFL data first.
+
+Requires Python 3.12.
+
+```bash
+git clone https://github.com/<github-user>/nfl-model.git
+cd nfl-model
+
+python3.12 -m venv .venv            # or: make setup
+source .venv/bin/activate           # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+
+streamlit run dashboard/app.py      # or: make dashboard
+```
+
+Streamlit opens the dashboard in your browser at <http://localhost:8501>. Stop it with `Ctrl+C`
+in the terminal. If port 8501 is busy, add `--server.port 8502`.
+
+| Tab | Shows | Needs |
+|---|---|---|
+| Weekly projections | Top projected players and full stat lines for a logged week. Filter by model, scoring format, position, team, or player; download as CSV. | `predictions/*.parquet` (committed) |
+| Backtest | Each model's MAE, Spearman, and top-N hit rate by season, position, and week, plus per-stat bias and MAE heatmaps. | `reports/data/` (committed) |
+| Live scores | How logged projections did once the games were played. | `predictions/scored/` (created by `make score`) |
+| Player explorer | One player's projected vs. actual points, game by game, since 2019. | the full local backtest (`make backfill`, then `make backtest`) |
+
+To see new results, refresh the browser tab after `make predict`, `make score`, or `make backtest`.
+If a tab doesn't update, use **⋮ → Clear cache** in the dashboard menu.
+
 ## Weekly workflow
 
 ```bash
@@ -27,8 +59,8 @@ make predict    # Thu before TNF: refresh data, log this week's projections -> p
 git add predictions && git commit -m "Week N projections"   # timestamps the log
 ```
 
-Other commands: `make backfill` (first run), `make update`, `make db`, `make backtest`, `make test`,
-`make new-season SEASON=2027`.
+Other commands: `make backfill` (first run, downloads 2018+ data, takes a while), `make update`, `make db`,
+`make backtest`, `make test`, `make dashboard`, `make new-season SEASON=2027`.
 
 ## Pipeline
 
@@ -48,6 +80,7 @@ nflreadpy ─► data/raw/<source>/season=YYYY.parquet          src/ingest/sourc
 | features | built on demand | Point-in-time averages, `<method>__<stat>` |
 | predictions | `predictions/<season>_wk<WW>.parquet` | Every model's projected line, logged before kickoff (committed) |
 | scores | `predictions/scored/`, `reports/` | Graded logs and the backtest and live summaries (committed) |
+| dashboard data | `reports/data/` | Small backtest summary tables written by `make backtest` (committed) |
 
 Players are keyed on the nflverse/GSIS `player_id`, never on names.
 
@@ -77,8 +110,9 @@ src/models/      StatModel interface, average-based models
 src/eval/        walk-forward backtest, metrics
 src/predict/     weekly log and scoring
 scripts/         CLI entry points (wrapped by the Makefile)
+dashboard/       Streamlit app (make dashboard)
 tests/           leakage tests, scoring and database integrity
 notebooks/       exploration only (nothing downstream depends on them)
 predictions/     weekly prediction log
-reports/         backtest and live-score summaries
+reports/         backtest and live-score summaries; reports/data/ feeds the dashboard
 ```

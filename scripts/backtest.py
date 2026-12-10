@@ -2,8 +2,9 @@
 
     python -m scripts.backtest [--start 2019] [--format half_ppr]
 
-Writes data/processed/backtest/*.parquet (full predictions) and reports/backtest_<format>.md
-(committed, so results are tracked over time).
+Writes data/processed/backtest/*.parquet (full predictions), plus reports/backtest_<format>.md and
+the small summary tables in reports/data/ (both committed: results are tracked over time and the
+dashboard works from a fresh clone).
 """
 import argparse
 
@@ -16,6 +17,14 @@ from src.eval.metrics import position_week_metrics, stat_errors, summarize
 from src.features.data import player_games
 from src.models.stat_averages import all_average_models
 from src.scoring import DEFAULT_FORMAT, FORMATS
+
+
+def export_summaries(pw: pl.DataFrame, se: pl.DataFrame, fmt: str) -> None:
+    """Small committed copies of the backtest metrics, read by the dashboard."""
+    d = ROOT / "reports" / "data"
+    d.mkdir(parents=True, exist_ok=True)
+    pw.write_parquet(d / f"backtest_position_week_{fmt}.parquet")
+    se.write_parquet(d / f"backtest_stat_errors_{fmt}.parquet")
 
 
 def main() -> None:
@@ -36,6 +45,7 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
     preds.write_parquet(out / f"predictions_{a.format}.parquet")
     pw.write_parquet(out / f"position_week_metrics_{a.format}.parquet")
+    export_summaries(pw, se, a.format)
 
     overall = summarize(pw).sort("mae")
     by_pos = summarize(pw, ["fantasy_pos"]).pivot(on="model", index="fantasy_pos", values="mae")
