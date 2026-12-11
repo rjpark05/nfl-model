@@ -220,12 +220,19 @@ def fetch_props(season: int, week: int, games: pl.DataFrame, markets: list[str] 
     return path, usage
 
 
-def load_props(season: int, week: int) -> pl.DataFrame | None:
-    """Every archived pull for the week, keeping each prop's latest pull before its game started."""
+def load_pulls(season: int, week: int) -> pl.DataFrame | None:
+    """Every archived pull for the week, as pulled (one row per prop per pull)."""
     files = sorted(odds_dir(season, week).glob("*.parquet"))
     if not files:
         return None
-    df = pl.concat([pl.read_parquet(f) for f in files], how="diagonal_relaxed")
+    return pl.concat([pl.read_parquet(f) for f in files], how="diagonal_relaxed")
+
+
+def load_props(season: int, week: int) -> pl.DataFrame | None:
+    """Every archived pull for the week, keeping each prop's latest pull before its game started."""
+    df = load_pulls(season, week)
+    if df is None:
+        return None
     df = df.filter(pl.col("fetched_at") < pl.col("commence_time"))
     key = ["event_id", "bookmaker", "market", "player_name", "side"]
     return df.sort("fetched_at").group_by(key, maintain_order=True).last()

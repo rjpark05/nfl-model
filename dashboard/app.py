@@ -699,6 +699,76 @@ def track_record(led: pl.DataFrame | None) -> None:
         hide_index=True, width="stretch")
 
 
+def model_check(led: pl.DataFrame | None) -> None:
+    """Calibration and closing line value over every recorded pick (report only)."""
+    from src.eval import market
+    if led is None or led.is_empty():
+        return
+    st.subheader("Model check: is the edge real?")
+    st.caption("Uses every settled bet in every tier, since Strong alone takes most of a season to say anything. "
+               "Nothing here changes the picks. Full tables in `reports/model_check.md`.")
+    left, right = st.columns([3, 2])
+    with left:
+        cm, cb = (market.calibration(led, c) for c in ("model_p", "book_p"))
+        cm, cb = (d.filter(pl.col("bets") >= 3) if d.height else d for d in (cm, cb))  # tiny groups mislead
+        if cm.is_empty():
+            st.info("Calibration appears once bets settle.")
+        else:
+            fig = go.Figure()
+            fig.add_trace(go.Scatter(x=[0.3, 0.85], y=[0.3, 0.85], mode="lines", name="Perfectly calibrated",
+                                     line=dict(color=NEUTRAL, dash="dot", width=1), hoverinfo="skip"))
+            for name, d, col, color in (("Model", cm, "model_says", SERIES[0]), ("Books", cb, "book_says", SERIES[1])):
+                fig.add_trace(go.Scatter(
+                    x=d[col], y=d["won"], mode="lines+markers", name=name, line=dict(color=color),
+                    marker=dict(size=10), error_y=dict(type="data", array=d["won_se"], thickness=1, color=color),
+                    customdata=d.select("bets", "bin").rows(),
+                    hovertemplate=f"{name} said %{{x:.0%}} (%{{customdata[1]}}), won %{{y:.0%}}"
+                                  "<br>%{customdata[0]} bets<extra></extra>"))
+            fig.update_layout(title="Predicted chance vs how often bets won", xaxis_title="Predicted chance to win",
+                              yaxis_title="Actually won", xaxis_tickformat=".0%", yaxis_tickformat=".0%",
+                              legend=dict(orientation="h", y=-0.25))
+            st.plotly_chart(style(fig, 360), width="stretch")
+            b = market.brier(led)
+            better = "model's" if b["loss_model"] < b["loss_book"] else "books'"
+            st.caption(f"Points under the dotted line: bets won less often than predicted. Bars are ±1 standard "
+                       f"error; groups under 3 bets left out. Over {b['bets']} settled bets the {better} chances fit better (log loss model "
+                       f"{b['loss_model']:.3f}, books {b['loss_book']:.3f}; lower is better).")
+    with right:
+        st.markdown("**Closing line value**")
+        c = market.clv_summary(led)
+        if c.is_empty() or not c["moved"].item():
+            st.info("Needs two `make lines` pulls in a week, e.g. one midweek and one a few hours before kickoff. "
+                    "It checks whether the line moved toward each pick between them: lines that keep moving your way "
+                    "show a real edge long before wins and losses can.")
+        else:
+            r = c.row(0, named=True)
+            s = market.clv_summary(led.filter(pl.col("tier") == "Strong"))
+            sr = s.row(0, named=True) if s.height else None
+            k = st.columns(2)
+            k[0].metric("Beat the close, all picks", pct_or_dash(r["beat_close_rate"]),
+                        help=f"{r['toward_pick']} of {r['moved']} picks whose line or price moved. Above 50% over "
+                             "many weeks means the model sees moves before the market makes them.")
+            k[1].metric("Beat the close, Strong", pct_or_dash(sr["beat_close_rate"]) if sr else "—",
+                        help=f"{sr['toward_pick']} of {sr['moved']}" if sr else None)
+            st.caption(f"Average line move toward the pick: {r['avg_line_move']:+.2f} points over "
+                       f"{r['tracked']} picks seen in two or more pulls.")
+        fit = market.fit_blend(led)
+        st.markdown("**Model vs book weighting**")
+        n = market.settled(led).height
+        if fit is None:
+            st.caption(f"Fitted once there are {market.MIN_FIT} settled bets ({n} so far): it learns how much "
+                       "weight the model's chances deserve next to the market's.")
+        else:
+            share = f"{fit['model_share']:.0%}" if fit["model_share"] is not None else "unclear"
+            st.metric("Model's share of the weight", share,
+                      help="From a logistic fit of results on the model's and the books' chances (in-sample). "
+                           "Well below 50%: the model's chances should be pulled toward the market's.")
+
+
+def pct_or_dash(v: float | None) -> str:
+    return "—" if v is None else f"{v:.0%}"
+
+
 def regression_chart(p: pl.DataFrame, stat_choice: str) -> None:
     """Model projection vs the book's line for one stat, with a least-squares fit."""
     import numpy as np
@@ -832,6 +902,7 @@ def tab_lines() -> None:
         st.info("No props match these filters.")
         st.divider()
         track_record(led)
+        model_check(led)
         return
     if player == "All players":
         pick_cards(p)
@@ -855,6 +926,7 @@ def tab_lines() -> None:
     regression_chart(p, stat)
     st.divider()
     track_record(led)
+    model_check(led)
 
 
 # ---------------------------------------------------------------- 4. Model evaluation

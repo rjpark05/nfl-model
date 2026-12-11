@@ -160,6 +160,16 @@ Track record section and in `reports/live_props.md`: each bet's price, what it p
 week's bets added up) and **lifetime EV** (the running total) next to actual profit. Profit that keeps
 falling short of EV means the model is overconfident. About 52.4% wins breaks even at -110.
 
+**Model check.** Below the track record, and in `reports/model_check.md` (local), `make score` checks
+whether the edge is real, using every settled bet in every tier (Strong alone takes most of a season to
+say anything). Nothing here changes the picks.
+- *Calibration:* of the bets the model gave a 60% chance, how many won, next to the books' own no-vig
+  chances on the same bets, overall and by stat and side. Once there are 300 settled bets, a logistic
+  fit of the results on both chances shows how much weight the model deserves next to the market.
+- *Closing line value:* whether the line moved toward each pick between the week's first pull and its
+  last before kickoff. It's a faster signal than wins and losses, and it needs two `make lines` runs in
+  the week: one midweek and one a few hours before kickoff.
+
 Props are stored in `data/raw/odds_props/` and are not committed (check The Odds API's terms before
 publishing their data). Historical props aren't on the free plan, so the comparison starts from your
 first pull. `make score` also grades each line against the model (the line's error vs the model's error,

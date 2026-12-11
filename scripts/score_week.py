@@ -102,9 +102,14 @@ def score_props(season: int, week: int, rows: pl.DataFrame, rerecord: bool = Fal
 
     # the dashboard's picks for the whole slate (same projections, lines and tiers), into the ledger
     cmp = compare(pl.read_parquet(log_path(season, week)), props, resid, "gbm_context")
-    led = ledger.record_week(picks(cmp), actual, final_teams, season, week, code_version(), force=rerecord)
+    from src.eval.market import line_history
+    from src.ingest.odds import load_pulls
+    hist = line_history(load_pulls(season, week))
+    led = ledger.record_week(picks(cmp), actual, final_teams, season, week, code_version(), force=rerecord,
+                             history=hist)
     run = ledger.running(led, "Strong")
     (ROOT / "reports" / "live_props.md").write_text(strong_report(led, run))
+    (ROOT / "reports" / "model_check.md").write_text(model_check_report(led))
 
     print("props graded:", graded.height)
     wk = run.filter((pl.col("season") == season) & (pl.col("week") == week))
@@ -177,6 +182,76 @@ def strong_report(led: pl.DataFrame, run: pl.DataFrame) -> str:
             pl.col("status").replace_strict(OUTCOME, default=pl.col("status")).alias("outcome"),
             pl.col("profit").map_elements(money, return_dtype=pl.Utf8).alias("profit"))
         out.append(f"## {s} week {w}\n\n{md_table(tbl)}\n")
+    return "\n".join(out)
+
+
+def pct(v: float | None, signed: bool = False) -> str:
+    return "—" if v is None else (f"{v:+.1%}" if signed else f"{v:.1%}")
+
+
+def model_check_report(led: pl.DataFrame) -> str:
+    """reports/model_check.md: calibration and closing line value over every recorded pick."""
+    from src.eval import market
+    out = ["# Model check: calibration and closing line value\n",
+           "Report only: nothing here changes the picks. Uses every settled bet in every tier (one pick per player "
+           "and stat), since Strong alone takes most of a season to say anything. Bets in the same game move "
+           "together, so the real uncertainty is somewhat wider than the ± shown.\n"]
+    cal = market.calibration(led)
+    b = market.brier(led)
+    out.append("## Calibration\n")
+    if cal.is_empty():
+        out.append("No settled bets yet.\n")
+    else:
+        out.append("Of the bets the model gave a given chance, how many won? A well-calibrated model's `won` matches "
+                   "`model says`. `book says` is the books' no-vig chance on the same bets: if the books' column "
+                   "is closer to `won`, the market knew better.\n")
+        out.append(md_table(cal.select(
+            pl.col("bin").alias("model chance"), "bets",
+            pl.col("model_says").map_elements(pct, return_dtype=pl.Utf8).alias("model says"),
+            pl.col("book_says").map_elements(pct, return_dtype=pl.Utf8).alias("book says"),
+            pl.format("{} ± {}", pl.col("won").map_elements(pct, return_dtype=pl.Utf8),
+                      pl.col("won_se").map_elements(pct, return_dtype=pl.Utf8)).alias("won"))) + "\n")
+        out.append(f"Over {b['bets']} settled bets: log loss model {b['loss_model']:.4f} vs books "
+                   f"{b['loss_book']:.4f}; Brier model {b['model']:.4f} vs books {b['book']:.4f} (lower is better). "
+                   f"Telling a 3-point win-rate edge from luck takes roughly {market.needed_bets():,} bets.\n")
+        fit = market.fit_blend(led)
+        if fit is None:
+            out.append(f"The model-vs-book weighting is fitted once there are {market.MIN_FIT} settled bets "
+                       f"({b['bets']} so far).\n")
+        else:
+            share = f"{fit['model_share']:.0%}" if fit["model_share"] is not None else "unclear (a negative weight)"
+            out.append(f"**Model vs book weighting** ({fit['bets']} bets, fitted on the same bets, so optimistic): "
+                       f"won ~ {fit['intercept']:+.2f} + {fit['model_coef']:.2f} x logit(model) + "
+                       f"{fit['book_coef']:.2f} x logit(book). The model's share of the weight: {share}. Log loss "
+                       f"books {fit['loss_book']:.4f}, model {fit['loss_model']:.4f}, blend {fit['loss_blend']:.4f}. "
+                       "A model share well below 50% means its chances should be pulled toward the market's.\n")
+        by = market.calibration_by(led, ["stat", "side"]).filter(pl.col("bets") >= 5)
+        if by.height:
+            out.append("### By stat and side\n\nWhere the model's chances run hot (won below model says) or cold. "
+                       "Groups with fewer than 5 bets left out.\n")
+            out.append(md_table(by.select(
+                "stat", "side", "bets", pl.col("model_says").map_elements(pct, return_dtype=pl.Utf8).alias("model says"),
+                pl.col("book_says").map_elements(pct, return_dtype=pl.Utf8).alias("book says"),
+                pl.col("won").map_elements(pct, return_dtype=pl.Utf8).alias("won"),
+                pl.col("won_minus_model").map_elements(lambda v: pct(v, True), return_dtype=pl.Utf8)
+                .alias("won - model"))) + "\n")
+    out.append("## Closing line value\n")
+    allc = market.clv_summary(led)
+    if allc.is_empty():
+        out.append("Needs two `make lines` pulls in a week (say one midweek, one a few hours before kickoff): it "
+                   "compares each pick's first line with its last before kickoff. Nothing to compare yet.\n")
+    else:
+        out.append("Between a prop's first pull and its last before kickoff, did the market move toward the pick's "
+                   "side? `beat close` counts only props that moved; above 50% over many weeks is strong evidence "
+                   "of a real edge. `line move` is in points toward the pick; `chance move` is the side's no-vig "
+                   "chance when the line stayed put.\n")
+        tiers = market.clv_summary(led, ["tier"])
+        rows = pl.concat([allc.with_columns(pl.lit("All").alias("tier")), tiers], how="diagonal_relaxed")
+        out.append(md_table(rows.select(
+            "tier", "tracked", "moved", "toward_pick",
+            pl.col("beat_close_rate").map_elements(pct, return_dtype=pl.Utf8).alias("beat close"),
+            pl.col("avg_line_move").round(2).alias("line move"),
+            pl.col("avg_prob_move").map_elements(lambda v: pct(v, True), return_dtype=pl.Utf8).alias("chance move"))) + "\n")
     return "\n".join(out)
 
 

@@ -12,6 +12,7 @@ Every pick is a single $100 bet at the best price found (the "optimal line"):
   status  won / lost / push, pending (game not played yet) or void (player didn't play: stake back)
 
 Weekly EV is the sum of ev over the week's bets that stand (not void); lifetime EV is the running sum.
+Each pick also carries closing line value (src/eval/market.py): its first and last line before kickoff.
 Over many weeks, actual profit against lifetime EV is the honest test of the model's edges.
 
 Stored locally in data/processed/pick_ledger.parquet (not committed: it holds sportsbook prices).
@@ -30,7 +31,8 @@ SETTLED = ["won", "lost", "push"]
 PICK_COLS = ["player_id", "player_name", "fantasy_pos", "team", "opponent", "stat", "side", "line", "book",
              "price", "model_proj", "model_p", "book_p", "edge", "ev", "tier", "commence_time"]
 GRADE_COLS = ["actual", "won", "profit", "status"]
-KEEP = ["season", "week", *PICK_COLS, "to_win", *GRADE_COLS, "recorded_at", "code_version"]
+CLV_COLS = ["pulls", "open_line", "close_line", "open_p", "close_p", "clv_line", "clv_p", "beat_close"]
+KEEP = ["season", "week", *PICK_COLS, "to_win", *GRADE_COLS, *CLV_COLS, "recorded_at", "code_version"]
 
 
 def load(path=None) -> pl.DataFrame | None:
@@ -68,9 +70,11 @@ def grade(pk: pl.DataFrame, actual: pl.DataFrame, final_teams: set[str]) -> pl.D
 
 def record_week(pk: pl.DataFrame, actual: pl.DataFrame, final_teams: set[str], season: int, week: int,
                 code_version: str, force: bool = False, now: dt.datetime | None = None,
-                path=None) -> pl.DataFrame:
+                path=None, history: pl.DataFrame | None = None) -> pl.DataFrame:
     """Merge the week's current picks (picks() output, whole slate) into the ledger and grade them.
-    Picks already recorded for games that have kicked off are kept as they were unless force."""
+    Picks already recorded for games that have kicked off are kept as they were unless force.
+    history: src.eval.market.line_history of the week's pulls, for closing line value (refreshed
+    every run, since it only reads the archived pulls)."""
     path = path or LEDGER
     now = now or dt.datetime.now(dt.timezone.utc)
     led = load(path)
@@ -80,7 +84,11 @@ def record_week(pk: pl.DataFrame, actual: pl.DataFrame, final_teams: set[str], s
     if led is not None and not force:
         locked = led.filter(this & (pl.col("commence_time") <= now)).drop("season", "week")
         new = pl.concat([locked, new.join(locked, on=["player_id", "stat"], how="anti")], how="diagonal_relaxed")
-    week_rows = grade(new, actual, final_teams).with_columns(
+    week_rows = grade(new, actual, final_teams)
+    if history is not None:
+        from src.eval.market import with_clv
+        week_rows = with_clv(week_rows, history)
+    week_rows = week_rows.with_columns(
         pl.lit(season).cast(pl.Int32).alias("season"), pl.lit(week).cast(pl.Int32).alias("week"))
     week_rows = week_rows.select([c for c in KEEP if c in week_rows.columns])
     led = week_rows if led is None else pl.concat([led.filter(~this), week_rows], how="diagonal_relaxed")

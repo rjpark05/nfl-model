@@ -10,3 +10,4 @@ __pycache__/
 
 # lists sportsbook prices per player (The Odds API data): keep local
 reports/live_props.md
+reports/model_check.md

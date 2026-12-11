@@ -316,3 +316,56 @@ def test_ledger_locks_at_kickoff_and_tracks_weekly_and_lifetime_ev(tmp_path):
     led = ledger.record_week(pk2, _actual({"A": 6, "E": 2}), {"NYJ", "OPP", "BUF"}, 2026, 14, "v4", force=True,
                              now=mon, path=path)
     assert led.filter((pl.col("week") == 14) & (pl.col("player_id") == "A"))["tier"].item() == "Lean"
+
+
+# --- calibration and closing line value ------------------------------------------------------------
+def _pull(fetched, rows, kick=KICK2):
+    """rows: (player, stat, line, over_price, under_price) at FanDuel"""
+    out = []
+    for name, stat, line, op, up in rows:
+        for side, price in (("Over", op), ("Under", up)):
+            out.append(dict(event_id="e1", commence_time=kick, home_team="BUF", away_team="NYJ", bookmaker="fanduel",
+                            book="FanDuel", market="m", stat=stat, player_name=name, side=side, price=price,
+                            point=line, fetched_at=fetched))
+    return pl.DataFrame(out)
+
+
+def test_clv_line_and_price_moves():
+    from src.eval import market
+    t1 = _dt.datetime(2026, 12, 10, 12, tzinfo=_dt.timezone.utc)
+    t2 = _dt.datetime(2026, 12, 14, 15, tzinfo=_dt.timezone.utc)
+    late = _dt.datetime(2026, 12, 14, 19, tzinfo=_dt.timezone.utc)      # after kickoff: ignored
+    pulls = pl.concat([
+        _pull(t1, [("Al", "receptions", 4.5, -110, -110), ("Bo", "receptions", 4.5, -110, -110),
+                   ("Cy", "receptions", 4.5, -110, -110), ("Di", "receptions", 4.5, -110, -110)]),
+        _pull(t2, [("Al", "receptions", 3.5, -110, -110),      # under pick: line dropped -> beat close
+                   ("Bo", "receptions", 4.5, -140, 115),       # over pick: same line, over got pricier -> beat
+                   ("Cy", "receptions", 5.5, -110, -110)]),    # under pick: line rose -> lost to close
+        _pull(late, [("Di", "receptions", 9.5, -110, -110)])])  # Di only seen once before kickoff
+    hist = market.line_history(pulls)
+    pk = pl.DataFrame({"player_name": ["Al", "Bo", "Cy", "Di"], "stat": ["receptions"] * 4,
+                       "book": ["FanDuel"] * 4, "side": ["Under", "Over", "Under", "Over"]})
+    r = {x["player_name"]: x for x in market.with_clv(pk, hist).iter_rows(named=True)}
+    assert (r["Al"]["clv_line"], r["Al"]["beat_close"]) == (1.0, True)
+    assert r["Bo"]["clv_line"] == 0 and r["Bo"]["clv_p"] > 0.05 and r["Bo"]["beat_close"] is True
+    assert (r["Cy"]["clv_line"], r["Cy"]["beat_close"]) == (-1.0, False)
+    assert r["Di"]["pulls"] == 1 and r["Di"]["beat_close"] is None
+    s = market.clv_summary(pl.DataFrame([r[k] for k in r]).with_columns(pl.lit("Strong").alias("tier")))
+    assert (s["tracked"].item(), s["moved"].item(), s["toward_pick"].item()) == (3, 3, 2)
+
+
+def test_calibration_and_blend_fit():
+    import numpy as np
+    from src.eval import market
+    rng = np.random.default_rng(0)
+    n = 2000
+    book = rng.uniform(0.35, 0.65, n)
+    model = np.clip(book + rng.normal(0, 0.12, n), 0.05, 0.95)          # model = book + pure noise
+    won = rng.uniform(size=n) < book                                      # outcomes follow the book
+    led = pl.DataFrame({"model_p": model, "book_p": book, "status": np.where(won, "won", "lost")})
+    cal = market.calibration(led)
+    assert cal["bets"].sum() == n and cal["won"].is_not_null().all()
+    fit = market.fit_blend(led)
+    assert fit["model_share"] is None or fit["model_share"] < 0.2        # learns to trust the book
+    assert fit["loss_book"] < fit["loss_model"]
+    assert market.fit_blend(led.head(100)) is None
