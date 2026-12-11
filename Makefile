@@ -24,7 +24,7 @@ predict-refresh:   ## re-project games that haven't kicked off (keeps rows for s
 	$(PY) -m scripts.predict_week --refresh $(if $(SEASON),--season $(SEASON)) $(if $(WEEK),--week $(WEEK))
 lines:             ## archive sportsbook player props for the week (FORGET_KEY=1 clears the cached key)
 	$(PY) -m scripts.fetch_lines $(if $(SEASON),--season $(SEASON)) $(if $(WEEK),--week $(WEEK)) $(if $(FORGET_KEY),--forget-key)
-score:             ## score last week and grade its picks (SEASON=, WEEK=; RERECORD=1 replaces recorded picks)
+score:             ## score last week and grade its picks (SEASON=, WEEK=; RERECORD=1 rebuilds the week's picks)
 	$(PY) -m scripts.score_week $(if $(SEASON),--season $(SEASON)) $(if $(WEEK),--week $(WEEK)) $(if $(RERECORD),--rerecord-picks)
 backtest:
 	$(PY) -m scripts.backtest

@@ -7,3 +7,6 @@ __pycache__/
 .ipynb_checkpoints/
 .DS_Store
 *.egg-info/
+
+# lists sportsbook prices per player (The Odds API data): keep local
+reports/live_props.md

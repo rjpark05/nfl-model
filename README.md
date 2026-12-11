@@ -148,17 +148,22 @@ of separate edges). The cut-offs are judgment calls set on the first week of lin
 Below the picks, a scatter of model projection against the book's line for one stat, with a least-squares
 fit (slope, intercept, R²), shows where the model and the books agree and where they part ways.
 
-**Track record.** `make score` grades the week's picks ($100 each at the price shown) and adds them to a
-permanent record, `data/processed/pick_ledger.parquet` (local, not committed). A recorded week never
-changes, even if the tier cut-offs or the model do; `make score RERECORD=1` replaces one on purpose. The
-tab's Track record section and `reports/live_props.md` keep a running tally of the Strong picks: W-L-push,
-win rate, profit, ROI, and what the model expected them to make (the sum of each pick's value per $100).
-Actual profit well below expected means the model is overconfident. About 52.4% wins breaks even at -110.
+**Track record.** `make score` records the week's picks from the full slate, exactly as the tab shows
+them, in `data/processed/pick_ledger.parquet` (local, not committed), and grades them as games finish.
+Run it as often as you like during the week: a pick locks when its game kicks off (later line pulls,
+model refreshes or cut-off changes don't touch it), unplayed games show as pending, and a player who
+doesn't play voids the bet. `make score RERECORD=1` rebuilds a week's picks from scratch.
+
+The Strong picks are tracked as single $100 bets at the best price between the two books, in the tab's
+Track record section and in `reports/live_props.md`: each bet's price, what it pays if it hits, its EV
+(model chance x payout - chance of losing x $100), the result and the profit, plus **weekly EV** (the
+week's bets added up) and **lifetime EV** (the running total) next to actual profit. Profit that keeps
+falling short of EV means the model is overconfident. About 52.4% wins breaks even at -110.
 
 Props are stored in `data/raw/odds_props/` and are not committed (check The Odds API's terms before
 publishing their data). Historical props aren't on the free plan, so the comparison starts from your
-first pull. `make score` grades it afterward: the line's error vs the model's error, and how often the
-actual result landed on the side of the line the model leaned to (summary in `reports/live_props.md`).
+first pull. `make score` also grades each line against the model (the line's error vs the model's error,
+and which side the result landed on) in `data/processed/lines_scored/`.
 
 ## Pipeline
 

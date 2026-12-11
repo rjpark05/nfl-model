@@ -250,30 +250,69 @@ def test_score_picks_won_push_and_profit():
 
 
 # --- pick ledger ----------------------------------------------------------------------------------
-def _graded(tier_won_profit_ev):
-    return pl.DataFrame([dict(player_id=f"P{i}", player_name=f"P{i}", fantasy_pos="WR", team="NYJ", opponent="DEN",
-                              stat="receptions", side="Over", line=4.5, book="FanDuel", price=-110, model_proj=5.0,
-                              model_p=0.6, book_p=0.5, edge=0.1, ev=ev, tier=t, commence_time=None, actual=5.0,
-                              won=w, profit=pr) for i, (t, w, pr, ev) in enumerate(tier_won_profit_ev)])
+import datetime as _dt
+
+KICK1 = _dt.datetime(2026, 12, 11, 1, 15, tzinfo=_dt.timezone.utc)   # Thursday night
+KICK2 = _dt.datetime(2026, 12, 14, 18, 0, tzinfo=_dt.timezone.utc)   # Sunday
 
 
-def test_ledger_freezes_weeks_and_tallies(tmp_path):
+def _picks(rows):
+    """rows: (player_id, team, tier, side, line, price, ev, kickoff)"""
+    return pl.DataFrame([dict(player_id=pid, player_name=pid, fantasy_pos="WR", team=tm, opponent="OPP",
+                              stat="receptions", side=sd, line=ln, book="FanDuel", price=float(pr), model_proj=5.0,
+                              model_p=0.6, book_p=0.5, edge=0.25, ev=ev, tier=t, commence_time=k)
+                         for pid, tm, t, sd, ln, pr, ev, k in rows])
+
+
+def _actual(d):
+    return pl.DataFrame({"player_id": list(d), "receptions": [float(v) for v in d.values()]})
+
+
+def test_ledger_grades_statuses_and_to_win():
+    from src.predict import ledger
+    pk = _picks([("A", "NYJ", "Strong", "Over", 4.5, -110, 20.0, KICK1),   # won
+                 ("B", "NYJ", "Strong", "Under", 4.5, 150, 30.0, KICK1),   # lost
+                 ("C", "NYJ", "Strong", "Over", 5.0, -110, 10.0, KICK1),   # push
+                 ("D", "NYJ", "Strong", "Over", 4.5, -110, 10.0, KICK1),   # game final, no stats: void
+                 ("E", "BUF", "Strong", "Over", 4.5, -110, 10.0, KICK2)])  # game not played: pending
+    g = ledger.grade(pk, _actual({"A": 6, "B": 6, "C": 5}), {"NYJ", "OPP"})
+    r = {x["player_id"]: x for x in g.iter_rows(named=True)}
+    assert [r[k]["status"] for k in "ABCDE"] == ["won", "lost", "push", "void", "pending"]
+    assert abs(r["A"]["to_win"] - 90.909) < 1e-2 and r["B"]["to_win"] == 150.0
+    assert abs(r["A"]["profit"] - 90.909) < 1e-2 and r["B"]["profit"] == -100 and r["C"]["profit"] == 0
+    assert r["D"]["profit"] is None and r["E"]["profit"] is None and r["E"]["won"] is None
+
+
+def test_ledger_locks_at_kickoff_and_tracks_weekly_and_lifetime_ev(tmp_path):
     from src.predict import ledger
     path = tmp_path / "ledger.parquet"
-    wk1 = _graded([("Strong", True, 90.91, 20.0), ("Strong", False, -100.0, 25.0), ("Pass", None, 0.0, 1.0)])
-    led, rec = ledger.record_week(wk1, 2026, 14, "abc", path=path)
-    assert rec and led.height == 3
-    # recording the same week again (e.g. new thresholds) leaves it as it was
-    led, rec = ledger.record_week(_graded([("Strong", False, -100.0, 5.0)]), 2026, 14, "def", path=path)
-    assert not rec and led.height == 3 and set(led["code_version"]) == {"abc"}
-    led, _ = ledger.record_week(_graded([("Strong", True, 120.0, 30.0)]), 2026, 15, "abc", path=path)
-    run = ledger.running(led, "Strong")
-    assert run["picks"].to_list() == [2, 1]
-    last = run.row(-1, named=True)
-    assert (last["cum_wins"], last["cum_losses"], last["cum_pushes"]) == (2, 1, 0)
-    assert abs(last["cum_profit"] - 110.91) < 1e-9 and last["cum_expected"] == 75.0 and last["cum_staked"] == 300.0
-    t = dict(zip(*ledger.tally(led).select("tier", "pushes")))
-    assert t == {"Strong": 0, "Pass": 1}
-    # force replaces the week
-    led, rec = ledger.record_week(_graded([("Lean", True, 90.0, 9.0)]), 2026, 14, "xyz", force=True, path=path)
-    assert rec and led.filter(pl.col("week") == 14).height == 1
+    thu = _dt.datetime(2026, 12, 11, 5, tzinfo=_dt.timezone.utc)
+    pk = _picks([("A", "NYJ", "Strong", "Over", 4.5, -110, 20.0, KICK1),
+                 ("E", "BUF", "Strong", "Over", 4.5, -110, 10.0, KICK2)])
+    led = ledger.record_week(pk, _actual({"A": 6}), {"NYJ", "OPP"}, 2026, 14, "v1", now=thu, path=path)
+    w = ledger.running(led).row(0, named=True)
+    assert (w["picks"], w["wins"], w["pending"], w["ev"], w["staked"]) == (2, 1, 1, 30.0, 100.0)
+    # Saturday: new lines move both picks. A (kicked off) stays as recorded; E (not yet) is refreshed
+    sat = _dt.datetime(2026, 12, 13, 12, tzinfo=_dt.timezone.utc)
+    pk2 = _picks([("A", "NYJ", "Lean", "Under", 5.5, -110, 5.0, KICK1),
+                  ("E", "BUF", "Strong", "Over", 3.5, 120, 25.0, KICK2)])
+    led = ledger.record_week(pk2, _actual({"A": 6}), {"NYJ", "OPP"}, 2026, 14, "v2", now=sat, path=path)
+    r = {x["player_id"]: x for x in led.iter_rows(named=True)}
+    assert (r["A"]["tier"], r["A"]["side"], r["A"]["code_version"]) == ("Strong", "Over", "v1")
+    assert (r["E"]["line"], r["E"]["price"], r["E"]["status"]) == (3.5, 120.0, "pending")
+    # Monday: E's game is final and E lost; week 15 adds a void (doesn't count) and a win
+    mon = _dt.datetime(2026, 12, 15, 12, tzinfo=_dt.timezone.utc)
+    led = ledger.record_week(pk2, _actual({"A": 6, "E": 2}), {"NYJ", "OPP", "BUF"}, 2026, 14, "v3", now=mon, path=path)
+    k3 = _dt.datetime(2026, 12, 21, 18, tzinfo=_dt.timezone.utc)
+    pk15 = _picks([("F", "KC", "Strong", "Over", 4.5, 100, 40.0, k3), ("G", "KC", "Strong", "Over", 4.5, -110, 99.0, k3)])
+    led = ledger.record_week(pk15, _actual({"F": 7}), {"KC", "OPP"}, 2026, 15, "v3", now=mon, path=path)
+    run = ledger.running(led)
+    assert run["ev"].to_list() == [45.0, 40.0] and run["cum_ev"].to_list() == [45.0, 85.0]
+    t = run.row(-1, named=True)
+    assert (t["cum_wins"], t["cum_losses"], t["cum_pending"], t["cum_staked"]) == (2, 1, 0, 300.0)
+    assert abs(t["cum_profit"] - (90.909 - 100 + 100)) < 1e-2
+    assert run["void"].to_list() == [0, 1] and run["picks"].to_list() == [2, 1]
+    # force rebuilds the week from the current picks
+    led = ledger.record_week(pk2, _actual({"A": 6, "E": 2}), {"NYJ", "OPP", "BUF"}, 2026, 14, "v4", force=True,
+                             now=mon, path=path)
+    assert led.filter((pl.col("week") == 14) & (pl.col("player_id") == "A"))["tier"].item() == "Lean"

@@ -626,78 +626,77 @@ def money(v: float) -> str:
 
 
 def strong_banner(led: pl.DataFrame | None) -> None:
-    """One line with the Strong picks' record to date, above the filters."""
+    """One line with the Strong picks' record and EV to date, above the filters."""
     from src.predict import ledger
     if led is None or led.filter(pl.col("tier") == "Strong").is_empty():
-        st.caption("**Strong picks record:** nothing graded yet. `make score` grades each week's picks after the "
-                   "games and keeps a running tally (see Track record at the bottom of this tab).")
+        st.caption("**Strong picks:** nothing recorded yet. `make score` records each week's Strong picks as $100 "
+                   "bets at the best price and keeps weekly and lifetime EV (see Track record at the bottom).")
         return
     t = ledger.running(led, "Strong").row(-1, named=True)
+    pend = f", {t['cum_pending']} pending" if t["cum_pending"] else ""
     st.markdown(
-        f"**Strong picks to date:** {t['cum_wins']}-{t['cum_losses']}-{t['cum_pushes']} · "
-        f"{money(t['cum_profit'])} on ${t['cum_staked']:,.0f} staked (ROI {t['cum_roi']:+.1%}) · "
-        f"model expected {money(t['cum_expected'])}. Details in Track record below.")
+        f"**Strong picks, $100 each:** {t['cum_wins']}-{t['cum_losses']}-{t['cum_pushes']}{pend} · "
+        f"lifetime EV {money(t['cum_ev'])} · profit {money(t['cum_profit'])} on ${t['cum_staked']:,.0f} settled. "
+        "Details in Track record below.")
+
+
+OUTCOME = {"won": "✅ Won", "lost": "❌ Lost", "push": "Push", "pending": "⏳ Pending", "void": "Void (DNP)"}
 
 
 def track_record(led: pl.DataFrame | None) -> None:
+    """Strong picks as $100 single bets at the best price: weekly and lifetime EV against profit."""
     from src.predict import ledger
-    from src.predict.lines import TIER_ORDER
-    st.subheader("Track record")
-    if led is None or led.is_empty():
-        st.info("No picks graded yet. After the games, `make score` grades the week's picks ($100 each at the price "
-                "shown) and adds them to a permanent record. A recorded week never changes, even if the tier "
-                "cut-offs do, so this is the honest long-run test.")
+    st.subheader("Track record: Strong picks, $100 a bet")
+    sp = None if led is None else ledger.strong_picks(led)
+    if sp is None or sp.is_empty():
+        st.info("No Strong picks recorded yet. `make score` records each week's Strong picks as single $100 bets at "
+                "the best price and grades them as the games finish. A pick locks at kickoff, so this is the "
+                "honest long-run test.")
         return
     run = ledger.running(led, "Strong")
-    if run.height:
-        t = run.row(-1, named=True)
-        k = st.columns(5)
-        k[0].metric("Strong record", f"{t['cum_wins']}-{t['cum_losses']}-{t['cum_pushes']}", help="Wins-losses-pushes")
-        decided = t["cum_wins"] + t["cum_losses"]
-        k[1].metric("Win rate", f"{t['cum_wins'] / decided:.1%}" if decided else "—",
-                    help="Pushes left out. About 52.4% breaks even at −110.")
-        k[2].metric("Profit", money(t["cum_profit"]), help="$100 on every Strong pick at the price shown")
-        k[3].metric("ROI", f"{t['cum_roi']:+.1%}", help="Profit ÷ amount staked")
-        k[4].metric("Model expected", money(t["cum_expected"]),
-                    help="Sum of each pick's value per $100 when it was made. Actual profit far below this means "
-                         "the model's chances are too confident.")
-        if run.height >= 1:
-            labels = [f"{s} wk{w}" for s, w in run.select("season", "week").iter_rows()]
-            fig = go.Figure()
-            fig.add_trace(go.Scatter(x=labels, y=run["cum_profit"], mode="lines+markers", name="Actual profit",
-                                     line=dict(color=SERIES[0]),
-                                     hovertemplate="%{x}: %{y:+$,.0f}<extra>Actual</extra>"))
-            fig.add_trace(go.Scatter(x=labels, y=run["cum_expected"], mode="lines+markers", name="Model expected",
-                                     line=dict(color=SERIES[1], dash="dot"),
-                                     hovertemplate="%{x}: %{y:+$,.0f}<extra>Expected</extra>"))
-            fig.add_hline(y=0, line=dict(color=NEUTRAL, width=1))
-            fig.update_layout(title="Strong picks: running profit at $100 a pick", yaxis_title="Profit ($)",
-                              yaxis_tickprefix="$", legend=dict(orientation="h", y=-0.2))
-            st.plotly_chart(style(fig, 340), width="stretch")
-    else:
-        st.caption("No Strong picks graded yet.")
-
-    tiers = ledger.tally(led).with_columns(
-        pl.col("tier").replace_strict({t: i for i, t in enumerate(TIER_ORDER)}, default=99).alias("_o")
-    ).sort("_o").drop("_o")
-    st.markdown("**Every tier, all graded weeks** (if Strong and Lean don't beat Pass over time, the edges aren't real)")
+    t = w = run.row(-1, named=True)
+    k = st.columns(5)
+    k[0].metric("Record", f"{t['cum_wins']}-{t['cum_losses']}-{t['cum_pushes']}",
+                help=f"Wins-losses-pushes. {t['cum_pending']} pending." if t["cum_pending"] else "Wins-losses-pushes")
+    k[1].metric("Lifetime EV", money(t["cum_ev"]),
+                help="Sum of every Strong bet's expected value at $100 (model chance × to win − chance of losing × "
+                     "$100), pending bets included. Void bets are left out.")
+    k[2].metric(f"Weekly EV ({w['season']} wk{w['week']})", money(w["ev"]), help="The latest week's Strong bets")
+    k[3].metric("Profit", money(t["cum_profit"]), help=f"Settled bets only: ${t['cum_staked']:,.0f} staked")
+    k[4].metric("ROI", f"{t['cum_roi']:+.1%}" if t["cum_roi"] is not None else "—",
+                help="Profit ÷ amount staked on settled bets. About 52.4% wins breaks even at −110.")
+    if run.filter(pl.col("staked") > 0).height >= 2:  # a line needs two weeks of settled bets
+        labels = [f"{s} wk{w}" for s, w in run.select("season", "week").iter_rows()]
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=labels, y=run["cum_profit"], mode="lines+markers", name="Profit",
+                                 line=dict(color=SERIES[0]), hovertemplate="%{x}: %{y:+$,.0f}<extra>Profit</extra>"))
+        fig.add_trace(go.Scatter(x=labels, y=run["cum_ev_settled"], mode="lines+markers", name="EV of settled bets",
+                                 line=dict(color=SERIES[1], dash="dot"),
+                                 hovertemplate="%{x}: %{y:+$,.0f}<extra>EV</extra>"))
+        fig.add_hline(y=0, line=dict(color=NEUTRAL, width=1))
+        fig.update_layout(title="Lifetime profit vs lifetime EV, settled Strong bets", yaxis_title="Running total ($)",
+                          yaxis_tickformat="$,.0f", legend=dict(orientation="h", y=-0.2))
+        st.plotly_chart(style(fig, 320), width="stretch")
+        st.caption("Profit tracking below EV for many weeks means the model's chances are too confident.")
+    st.markdown("**By week**")
     st.dataframe(pl.DataFrame([{
-        "Tier": r["tier"], "Picks": r["picks"], "W-L-Push": f"{r['wins']}-{r['losses']}-{r['pushes']}",
-        "Win rate": f"{r['win_rate']:.1%}" if r["win_rate"] is not None else "—",
-        "Staked": f"${r['staked']:,.0f}", "Profit": money(r["profit"]), "ROI": f"{r['roi']:+.1%}",
-        "Model expected": money(r["expected_profit"])} for r in tiers.iter_rows(named=True)]).to_pandas(),
+        "Week": f"{r['season']} wk{r['week']}", "Bets": r["picks"],
+        "W-L-Push": f"{r['wins']}-{r['losses']}-{r['pushes']}", "Pending": r["pending"],
+        "Weekly EV": money(r["ev"]), "Weekly profit": money(r["profit"]),
+        "Lifetime EV": money(r["cum_ev"]), "Lifetime profit": money(r["cum_profit"])}
+        for r in run.reverse().iter_rows(named=True)]).to_pandas(), hide_index=True, width="stretch")
+    weeks = sp.select("season", "week").unique(maintain_order=True).rows()
+    pick = st.selectbox("Bets for week", weeks, format_func=lambda x: f"{x[0]} week {x[1]}", key="tr_week")
+    g = sp.filter((pl.col("season") == pick[0]) & (pl.col("week") == pick[1]))
+    st.dataframe(pl.DataFrame([{
+        "Player": f"{r['player_name']} ({r['team']})",
+        "Bet": f"{r['side']} {r['line']:g} {STAT_SHORT.get(r['stat'], r['stat'])}",
+        "Best price": f"{r['book']} {_price(r['price'])}", "To win": money(r["to_win"]), "EV": money(r["ev"]),
+        "Result": f"{r['actual']:g}" if r["actual"] is not None else "—",
+        "Outcome": OUTCOME.get(r["status"], r["status"]),
+        "Profit": money(r["profit"]) if r["profit"] is not None else "—"} for r in g.iter_rows(named=True)],
+        schema=["Player", "Bet", "Best price", "To win", "EV", "Result", "Outcome", "Profit"]).to_pandas(),
         hide_index=True, width="stretch")
-    with st.expander("Every graded Strong pick"):
-        s = led.filter(pl.col("tier") == "Strong").sort(["season", "week", "profit"], descending=[True, True, True])
-        st.dataframe(pl.DataFrame([{
-            "Week": f"{r['season']} wk{r['week']}", "Player": r["player_name"],
-            "Pick": f"{r['side']} {r['line']:g} {STAT_SHORT.get(r['stat'], r['stat'])}",
-            "Price": f"{r['book']} {_price(r['price'])}",
-            "Result": f"{r['actual']:g}" if r["actual"] is not None else "—",
-            "Outcome": "Push" if r["won"] is None else "Won" if r["won"] else "Lost",
-            "Profit": money(r["profit"]), "Expected": money(r["ev"])} for r in s.iter_rows(named=True)],
-            schema=["Week", "Player", "Pick", "Price", "Result", "Outcome", "Profit", "Expected"]).to_pandas(),
-            hide_index=True, width="stretch")
 
 
 def regression_chart(p: pl.DataFrame, stat_choice: str) -> None:
