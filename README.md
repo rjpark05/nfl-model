@@ -125,10 +125,10 @@ may come back empty).
 
 1. Get a free key there. The free plan has 500 credits a month; one full-week pull costs about 112.
 2. `make lines` before the games. If `ODDS_API_KEY` isn't set and no key is cached, it asks for the key
-   (typed hidden) and how many hours to keep it (default 4, max 24). The key is cached outside the repo
-   in `~/.cache/nfl-model/odds_api_key.json`, readable only by you, and asked for again once it expires.
-   A rejected key is dropped from the cache. `make lines FORGET_KEY=1` clears it. `export ODDS_API_KEY=...`
-   still works and takes priority. Never commit the key.
+   (typed hidden). The key is cached outside the repo in `~/.cache/nfl-model/odds_api_key.json`, readable
+   only by you, and kept until it runs out of credits or is rejected; then it's dropped and the next
+   `make lines` asks again (free-plan credits reset monthly). `make lines FORGET_KEY=1` clears it sooner.
+   `export ODDS_API_KEY=...` still works and takes priority. Never commit the key.
 3. Run `make lines` again closer to kickoff for sharper lines; the latest pull
    before each game is the one compared and graded.
 

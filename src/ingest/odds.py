@@ -1,9 +1,9 @@
 """Sportsbook and exchange player props (10 books, see BOOKMAKERS) from The Odds API (https://the-odds-api.com).
 
 API key: ODDS_API_KEY if set; otherwise a key cached by an earlier run (see KEY_CACHE); otherwise
-make lines asks for one in the terminal and caches it for a few hours (default 4). The cache lives
-outside the repo, readable only by you; a rejected key is dropped from it. Clear it with
-make lines FORGET_KEY=1.
+make lines asks for one in the terminal and caches it. The cached key is kept until it runs out of
+credits or the API rejects it; then it's dropped and the next make lines asks again. The cache lives
+outside the repo, readable only by you. Clear it sooner with make lines FORGET_KEY=1.
 Each pull is archived to data/raw/odds_props/season=YYYY/week=WW/<UTC time>.parquet (gitignored).
 Like FantasyPros weekly rankings, props are a current-only snapshot: history exists only from the
 first pull on, so archive every week you want to compare.
@@ -52,8 +52,6 @@ OPTIONAL_MARKETS = {"player_pass_completions": "completions", "player_pass_inter
 
 
 KEY_CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "nfl-model" / "odds_api_key.json"
-DEFAULT_CACHE_HOURS = 4.0
-MAX_CACHE_HOURS = 24.0
 
 
 class MissingKey(RuntimeError):
@@ -69,11 +67,12 @@ class OutOfCredits(RuntimeError):
 
 
 def cached_key(path: Path | None = None) -> str | None:
-    """The cached key if it hasn't expired; an expired or unreadable cache is deleted."""
+    """The cached key; an unreadable cache, or one with a time limit that has passed, is deleted."""
     path = path or KEY_CACHE
     try:
         data = json.loads(path.read_text())
-        if dt.datetime.fromisoformat(data["expires_at"]) > dt.datetime.now(dt.timezone.utc) and data["key"]:
+        exp = data.get("expires_at")   # caches written before keys were kept until spent had a time limit
+        if data["key"] and (exp is None or dt.datetime.fromisoformat(exp) > dt.datetime.now(dt.timezone.utc)):
             return data["key"]
     except FileNotFoundError:
         return None
@@ -83,54 +82,46 @@ def cached_key(path: Path | None = None) -> str | None:
     return None
 
 
-def cache_key(key: str, hours: float, path: Path | None = None) -> dt.datetime:
-    """Store the key until now + hours, in a file only the current user can read."""
+def cache_key(key: str, path: Path | None = None) -> None:
+    """Store the key, in a file only the current user can read, until it's spent or rejected."""
     path = path or KEY_CACHE
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    expires = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=hours)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
-        json.dump({"key": key, "expires_at": expires.isoformat()}, f)
+        json.dump({"key": key, "expires_at": None}, f)
     os.chmod(path, 0o600)
-    return expires
 
 
 def forget_key(path: Path | None = None) -> None:
     (path or KEY_CACHE).unlink(missing_ok=True)
 
 
-def parse_hours(text: str) -> float:
-    """Hours to keep the key: blank means the default; must be > 0 and at most MAX_CACHE_HOURS."""
-    text = text.strip()
-    if not text:
-        return DEFAULT_CACHE_HOURS
-    hours = float(text)
-    if not 0 < hours <= MAX_CACHE_HOURS:
-        raise ValueError(f"hours must be more than 0 and at most {MAX_CACHE_HOURS:g}")
-    return hours
+def drop_spent_key(key: str) -> bool:
+    """Forget a cached key once it's out of credits, so the next run asks for one. ODDS_API_KEY is
+    left alone (it isn't ours to forget). Returns whether the cache was cleared."""
+    if key and key == os.environ.get("ODDS_API_KEY", "").strip():
+        return False
+    if cached_key() == key:
+        forget_key()
+        return True
+    return False
 
 
 def prompt_key() -> str:
-    """Ask for the key and how long to keep it, then cache it. Needs an interactive terminal."""
+    """Ask for the key and cache it until it's spent. Needs an interactive terminal."""
     if not sys.stdin.isatty():
         raise MissingKey("no Odds API key: set ODDS_API_KEY or run make lines in a terminal to enter one "
                          "(free key from https://the-odds-api.com)")
     key = ""
     while not key:
         key = getpass.getpass("Odds API key (input hidden): ").strip()
-    while True:
-        try:
-            hours = parse_hours(input(f"Keep it for how many hours? [{DEFAULT_CACHE_HOURS:g}]: "))
-            break
-        except ValueError as e:
-            print(f"  {e}")
-    expires = cache_key(key, hours)
-    print(f"Key cached until {expires.astimezone():%a %H:%M %Z} in {KEY_CACHE}")
+    cache_key(key)
+    print(f"Key saved in {KEY_CACHE} until it runs out of credits (make lines FORGET_KEY=1 removes it sooner)")
     return key
 
 
 def api_key() -> tuple[str, str]:
-    """(key, source): ODDS_API_KEY, then an unexpired cached key, then ask. source is env/cache/prompt."""
+    """(key, source): ODDS_API_KEY, then the cached key, then ask. source is env/cache/prompt."""
     key = os.environ.get("ODDS_API_KEY", "").strip()
     if key:
         return key, "env"
@@ -168,6 +159,9 @@ def _events() -> tuple[str, list, dict]:
         try:
             events, usage = _get(key, "/events")
             return key, events, usage
+        except OutOfCredits:
+            drop_spent_key(key)
+            raise
         except KeyRejected as e:
             if source == "env":
                 raise MissingKey(f"ODDS_API_KEY was rejected: {e}") from None
@@ -202,6 +196,7 @@ def fetch_props(season: int, week: int, games: pl.DataFrame, markets: list[str] 
             data, usage = _get(key, f"/events/{ev['id']}/odds", markets=",".join(markets),
                                bookmakers=",".join(BOOKMAKERS), oddsFormat="american")
         except OutOfCredits as e:
+            drop_spent_key(key)
             if not rows:
                 raise
             log.warning("out of Odds API credits (%s); saving the games pulled so far", e)
@@ -217,6 +212,8 @@ def fetch_props(season: int, week: int, games: pl.DataFrame, markets: list[str] 
                                      player_name=o.get("description"), side=o.get("name"),
                                      price=int(o["price"]), point=float(o["point"]),
                                      last_update=m.get("last_update"), fetched_at=fetched))
+    if str(usage.get("x-requests-remaining", "")).strip() in ("0", "0.0"):
+        drop_spent_key(key)
     if not rows:
         log.warning("no props returned for %s wk%s (games may have started, or books haven't posted yet)", season, week)
         return None, usage

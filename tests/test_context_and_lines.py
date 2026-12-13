@@ -112,31 +112,40 @@ import pytest
 from src.ingest import odds
 
 
-def test_key_cache_roundtrip_expiry_and_permissions(tmp_path):
+def test_key_cache_kept_until_spent_and_permissions(tmp_path):
     path = tmp_path / "k" / "key.json"
     assert odds.cached_key(path) is None
-    odds.cache_key("abc123", 2, path)
+    odds.cache_key("abc123", path)
     assert odds.cached_key(path) == "abc123"
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert _json.loads(path.read_text())["expires_at"] is None          # no time limit
     past = (_dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(minutes=1)).isoformat()
     path.write_text(_json.dumps({"key": "abc123", "expires_at": past}))
-    assert odds.cached_key(path) is None and not path.exists()   # expired -> deleted
+    assert odds.cached_key(path) is None and not path.exists()   # old-style cache past its limit -> deleted
     path.write_text("not json")
     assert odds.cached_key(path) is None and not path.exists()   # corrupt -> deleted
 
 
-def test_parse_hours():
-    assert odds.parse_hours("") == odds.DEFAULT_CACHE_HOURS
-    assert odds.parse_hours(" 6 ") == 6
-    for bad in ("0", "-1", "25", "abc"):
-        with pytest.raises(ValueError):
-            odds.parse_hours(bad)
+def test_spent_key_is_dropped_but_env_key_left_alone(tmp_path, monkeypatch):
+    monkeypatch.setattr(odds, "KEY_CACHE", tmp_path / "key.json")
+    monkeypatch.delenv("ODDS_API_KEY", raising=False)
+    odds.cache_key("cached")
+
+    def out(key, path, **params):
+        raise odds.OutOfCredits("Usage quota has been reached (OUT_OF_USAGE_CREDITS)")
+    monkeypatch.setattr(odds, "_get", out)
+    with pytest.raises(odds.OutOfCredits):
+        odds._events()
+    assert not (tmp_path / "key.json").exists()
+    odds.cache_key("cached")
+    monkeypatch.setenv("ODDS_API_KEY", "envkey")
+    assert odds.drop_spent_key("envkey") is False and odds.cached_key() == "cached"
 
 
 def test_key_order_env_then_cache_then_prompt(tmp_path, monkeypatch):
     monkeypatch.setattr(odds, "KEY_CACHE", tmp_path / "key.json")
     monkeypatch.setenv("ODDS_API_KEY", "envkey")
-    odds.cache_key("cachedkey", 1)
+    odds.cache_key("cachedkey")
     assert odds.api_key() == ("envkey", "env")
     monkeypatch.delenv("ODDS_API_KEY")
     assert odds.api_key() == ("cachedkey", "cache")
@@ -176,7 +185,7 @@ def test_errors_classified(monkeypatch):
 def test_rejected_cached_key_is_dropped_and_reprompted_once(tmp_path, monkeypatch):
     monkeypatch.setattr(odds, "KEY_CACHE", tmp_path / "key.json")
     monkeypatch.delenv("ODDS_API_KEY", raising=False)
-    odds.cache_key("stale", 1)
+    odds.cache_key("stale")
     monkeypatch.setattr(odds, "prompt_key", lambda: "fresh")
 
     def fake_get(key, path, **params):

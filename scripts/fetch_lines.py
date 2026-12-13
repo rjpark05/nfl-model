@@ -1,9 +1,9 @@
-"""Pull DraftKings and FanDuel player props for a week's games that haven't started.
+"""Pull player props from 10 books and exchanges for a week's games that haven't started.
 
     python -m scripts.fetch_lines [--season 2026 --week 14] [--extra-markets] [--forget-key]
 
-Uses ODDS_API_KEY if set, else a key cached by an earlier run, else asks for the key and how many
-hours to keep it (see src/ingest/odds.py).
+Uses ODDS_API_KEY if set, else a key cached by an earlier run, else asks for the key. A cached key is
+kept until it runs out of credits, then forgotten so the next run asks again (see src/ingest/odds.py).
 
 Archives to data/raw/odds_props/ (gitignored). The dashboard's Sportsbook tab compares them with the
 logged projections; make score grades both once the games are played. Best run close to kickoff
@@ -46,11 +46,14 @@ def main() -> None:
     except MissingKey as e:
         raise SystemExit(str(e))
     except OutOfCredits as e:
-        raise SystemExit(f"out of Odds API credits for this month: {e}")
+        raise SystemExit(f"out of Odds API credits: {e}. The cached key was removed; the next make lines will "
+                         "ask for a key (credits on the free plan reset monthly).")
     except KeyboardInterrupt:
         raise SystemExit("\ncancelled")
     print(f"saved {path}" if path else "nothing saved")
     print(f"Odds API credits: used {usage.get('x-requests-used')}, remaining {usage.get('x-requests-remaining')}")
+    if str(usage.get("x-requests-remaining", "")).strip() in ("0", "0.0"):
+        print("That was the key's last credit: it was removed from the cache, and the next make lines will ask for a key.")
 
 
 if __name__ == "__main__":
