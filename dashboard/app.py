@@ -422,20 +422,27 @@ PICK_COLS = {
     "Pick": st.column_config.TextColumn("Pick", help="The side of the line the model favors"),
     "Best price": st.column_config.TextColumn("Best price", help="The book with the better line or price for this side"),
     "Model": st.column_config.NumberColumn("Model proj", format="%.1f"),
-    "Book %": st.column_config.NumberColumn("Book chance", format="%.0f%%",
-                                            help="The book's chance for this side, with the vig removed"),
+    "Book %": st.column_config.NumberColumn("Market chance", format="%.0f%%",
+                                            help="The other books' average fair chance for this side at this line"),
     "Model %": st.column_config.NumberColumn("Model chance", format="%.0f%%",
                                              help="The model's chance for this side, from its own past misses, "
                                                   "adjusted for its average lean on this stat"),
-    "Edge": st.column_config.NumberColumn("Edge", format="+%.0f pts",
-                                          help="Model chance − book chance, in percentage points"),
+    "Our %": st.column_config.NumberColumn("Our chance", format="%.0f%%",
+                                           help="Market chance + K × (model − market); K learned from settled bets"),
+    "Edge": st.column_config.NumberColumn("Edge", format="%+.1f pts",
+                                          help="Our chance − the price's break-even chance (vig included)"),
     "Last 5": st.column_config.TextColumn("Last 5", help="Games this season that cleared this side of the line"),
-    "Other book": st.column_config.TextColumn("Other book"),
+    "Other book": st.column_config.TextColumn("Other books"),
 }
 
 
 def _price(p) -> str:
     return f"{int(p):+d}" if p is not None else "—"
+
+
+def breakeven(price: float) -> float:
+    """The chance a price needs to break even (vig included)."""
+    return 100 / (price + 100) if price > 0 else -price / (-price + 100)
 
 
 def _last5(recent: pl.DataFrame | None, pid: str, stat: str) -> list[tuple[str, float]]:
@@ -461,7 +468,8 @@ def pick_table(p: pl.DataFrame, recent) -> pl.DataFrame:
             "Game": f"{r['team']} v {r['opponent']}",
             "Pick": f"{r['side']} {r['line']:g} {STAT_SHORT.get(r['stat'], r['stat'])}",
             "Best price": f"{r['book']} {_price(r['price'])}", "Model": r["model_proj"],
-            "Book %": r["book_p"] * 100, "Model %": r["model_p"] * 100, "Edge": r["edge"] * 100,
+            "Book %": r["market_p"] * 100, "Model %": r["model_p"] * 100, "Our %": r["p"] * 100,
+            "Edge": (r["p"] - breakeven(r["price"])) * 100,
             "Last 5": _hits(games, r["side"], r["line"]), "Other book": r["other_books"] or "—",
             "_tier": r["tier"]})
     return pl.DataFrame(rows, infer_schema_length=None)
@@ -496,8 +504,8 @@ def pick_cards(p: pl.DataFrame) -> None:
             <div style="font-size:0.8rem;color:#444">{r['fantasy_pos']} · {r['team']} v {r['opponent']}</div>
             <div style="font-size:1rem;font-weight:600;margin-top:6px">{r['side']} {r['line']:g}
             {stat_label(r['stat'])}</div>
-            <div style="font-size:0.8rem;color:#333">{r['book']} {_price(r['price'])} · model {r['model_p']:.0%}
-            vs book {r['book_p']:.0%} · <b>+{r['edge'] * 100:.0f} pts</b></div></div>""",
+            <div style="font-size:0.8rem;color:#333">{r['book']} {_price(r['price'])} · our {r['p']:.0%}
+            vs break-even {breakeven(r['price']):.0%} · <b>{(r['p'] - breakeven(r['price'])) * 100:+.1f} pts</b></div></div>""",
             unsafe_allow_html=True)
 
 
@@ -525,13 +533,14 @@ def prop_detail(r: dict, log_row: dict | None, recent, resid, gaps: list[dict]) 
                    "usually right.")
 
     k = st.columns(4)
-    k[0].metric("Book chance", f"{r['book_p']:.0%}", help=f"{r['book']}: {side.lower()} {_price(r['price'])}, "
-                "vig removed using both sides' prices")
+    k[0].metric("Market chance", f"{r['market_p']:.0%}", help="The other books' average fair chance at this line "
+                f"(vig removed). {r['book']}'s own: {r['book_p']:.0%}.")
     k[1].metric("Model chance", f"{r['model_p']:.0%}")
-    k[2].metric("Edge", f"+{r['edge'] * 100:.0f} pts")
-    k[3].metric("Value at this price", "—" if news else f"{r['ev']:+.0f} per $100",
-                help="Expected profit per $100 if the model's chance is right. It includes the vig, "
-                     "so a small edge can still be negative.")
+    k[2].metric("Our chance", f"{r['p']:.0%}", help=f"Market + {r['k']:.2f} × (model − market). "
+                f"Break-even at {_price(r['price'])}: {breakeven(r['price']):.0%}.")
+    win = r["price"] / 100 if r["price"] > 0 else 100 / -r["price"]
+    k[3].metric("Pays on $100", f"+${100 * win:,.0f}",
+                help=f"Profit on a $100 bet at {r['book']} {_price(r['price'])} if it hits; −$100 if it misses.")
 
     games = _last5(recent, r["player_id"], stat)
     left, right = st.columns([3, 2])
@@ -580,15 +589,18 @@ def prop_detail(r: dict, log_row: dict | None, recent, resid, gaps: list[dict]) 
         st.markdown("**Where the edge comes from**")
         side_word = "over" if side == "Over" else "under"
         bits = [
-            f"**The book:** {r['book']} prices the {side_word} at {_price(r['price'])}. With the vig removed "
-            f"(using both sides' prices), that's a **{r['book_p']:.0%}** chance.",
+            f"**The market:** the other books at this line give the {side_word} a **{r['market_p']:.0%}** fair "
+            f"chance (vig removed). {r['book']} prices it at {_price(r['price'])}, which needs "
+            f"{breakeven(r['price']):.0%} to break even.",
             f"**The model:** it projects **{r['model_proj']:.1f}** {label}. In past games where it projected about "
             f"that much, the result finished {side_word} {line:g} about **{r['model_p']:.0%}** of the time"
             + (f" (after taking out its average lean on {label} this week, {r['lean_adj'] * 100:+.0f} pts on the over)"
                if abs(r.get("lean_adj") or 0) >= 0.005 else "") + ".",
-            f"**Edge:** {r['model_p']:.0%} − {r['book_p']:.0%} = **+{r['edge'] * 100:.0f} pts**. "
-            + ("Not trustworthy here: the model is probably missing news about his role." if news else
-               f"At {_price(r['price'])}, that's {r['ev']:+.0f} per $100 if the model is right."),
+            f"**Our chance:** {r['market_p']:.0%} + {r['k']:.2f} × ({r['model_p']:.0%} − {r['market_p']:.0%}) = "
+            f"**{r['p']:.0%}**, against {breakeven(r['price']):.0%} to break even: "
+            f"**{(r['p'] - breakeven(r['price'])) * 100:+.1f} pts**. "
+            + ("Not trustworthy here: the model and the market are too far apart, so the model is probably missing "
+               "news." if news else ""),
         ]
         if games:
             bits.append(f"**Recent games:** {_hits(games, side, line)} of his last {len(games)} finished {side_word} "
@@ -626,25 +638,25 @@ def money(v: float) -> str:
 
 
 def strong_banner(led: pl.DataFrame | None) -> None:
-    """One line with the Strong picks' record and EV to date, above the filters."""
+    """One line with the Strong picks' settled record, profit and ROI to date, above the filters."""
     from src.predict import ledger
     if led is None or led.filter(pl.col("tier") == "Strong").is_empty():
         st.caption("**Strong picks:** nothing recorded yet. `make score` records each week's Strong picks as $100 "
-                   "bets at the best price and keeps weekly and lifetime EV (see Track record at the bottom).")
+                   "bets at the best price and tracks profit and ROI as they settle (Track record at the bottom).")
         return
     t = ledger.running(led, "Strong").row(-1, named=True)
     pend = f", {t['cum_pending']} pending" if t["cum_pending"] else ""
+    roi = f" (ROI {t['cum_roi']:+.1%})" if t["cum_roi"] is not None else ""
     st.markdown(
         f"**Strong picks, $100 each:** {t['cum_wins']}-{t['cum_losses']}-{t['cum_pushes']}{pend} · "
-        f"lifetime EV {money(t['cum_ev'])} · profit {money(t['cum_profit'])} on ${t['cum_staked']:,.0f} settled. "
-        "Details in Track record below.")
+        f"profit {money(t['cum_profit'])} on ${t['cum_staked']:,.0f} settled{roi}. Details in Track record below.")
 
 
 OUTCOME = {"won": "✅ Won", "lost": "❌ Lost", "push": "Push", "pending": "⏳ Pending", "void": "Void (DNP)"}
 
 
 def track_record(led: pl.DataFrame | None) -> None:
-    """Strong picks as $100 single bets at the best price: weekly and lifetime EV against profit."""
+    """Strong picks as $100 single bets at the best price: settled record, profit and ROI."""
     from src.predict import ledger
     st.subheader("Track record: Strong picks, $100 a bet")
     sp = None if led is None else ledger.strong_picks(led)
@@ -654,36 +666,33 @@ def track_record(led: pl.DataFrame | None) -> None:
                 "honest long-run test.")
         return
     run = ledger.running(led, "Strong")
-    t = w = run.row(-1, named=True)
+    t = run.row(-1, named=True)
     k = st.columns(5)
     k[0].metric("Record", f"{t['cum_wins']}-{t['cum_losses']}-{t['cum_pushes']}",
                 help=f"Wins-losses-pushes. {t['cum_pending']} pending." if t["cum_pending"] else "Wins-losses-pushes")
-    k[1].metric("Lifetime EV", money(t["cum_ev"]),
-                help="Sum of every Strong bet's expected value at $100 (model chance × to win − chance of losing × "
-                     "$100), pending bets included. Void bets are left out.")
-    k[2].metric(f"Weekly EV ({w['season']} wk{w['week']})", money(w["ev"]), help="The latest week's Strong bets")
-    k[3].metric("Profit", money(t["cum_profit"]), help=f"Settled bets only: ${t['cum_staked']:,.0f} staked")
-    k[4].metric("ROI", f"{t['cum_roi']:+.1%}" if t["cum_roi"] is not None else "—",
-                help="Profit ÷ amount staked on settled bets. About 52.4% wins breaks even at −110.")
+    decided = t["cum_wins"] + t["cum_losses"]
+    k[1].metric("Win rate", f"{t['cum_wins'] / decided:.1%}" if decided else "—",
+                help="Pushes left out. About 52.4% breaks even at −110.")
+    k[2].metric("Staked", f"${t['cum_staked']:,.0f}", help="$100 on every settled bet. Pending and void bets aren't counted.")
+    k[3].metric("Profit", money(t["cum_profit"]))
+    k[4].metric("ROI", f"{t['cum_roi']:+.1%}" if t["cum_roi"] is not None else "—", help="Profit ÷ amount staked")
     if run.filter(pl.col("staked") > 0).height >= 2:  # a line needs two weeks of settled bets
         labels = [f"{s} wk{w}" for s, w in run.select("season", "week").iter_rows()]
-        fig = go.Figure()
-        fig.add_trace(go.Scatter(x=labels, y=run["cum_profit"], mode="lines+markers", name="Profit",
-                                 line=dict(color=SERIES[0]), hovertemplate="%{x}: %{y:+$,.0f}<extra>Profit</extra>"))
-        fig.add_trace(go.Scatter(x=labels, y=run["cum_ev_settled"], mode="lines+markers", name="EV of settled bets",
-                                 line=dict(color=SERIES[1], dash="dot"),
-                                 hovertemplate="%{x}: %{y:+$,.0f}<extra>EV</extra>"))
+        fig = go.Figure(go.Scatter(x=labels, y=run["cum_profit"], mode="lines+markers", name="Profit",
+                                   line=dict(color=SERIES[0]), customdata=run["cum_roi"],
+                                   hovertemplate="%{x}: %{y:+$,.0f} (ROI %{customdata:+.1%})<extra></extra>"))
         fig.add_hline(y=0, line=dict(color=NEUTRAL, width=1))
-        fig.update_layout(title="Lifetime profit vs lifetime EV, settled Strong bets", yaxis_title="Running total ($)",
-                          yaxis_tickformat="$,.0f", legend=dict(orientation="h", y=-0.2))
-        st.plotly_chart(style(fig, 320), width="stretch")
-        st.caption("Profit tracking below EV for many weeks means the model's chances are too confident.")
+        fig.update_layout(title="Running profit, settled Strong bets", yaxis_title="Profit ($)",
+                          yaxis_tickformat="$,.0f", showlegend=False)
+        st.plotly_chart(style(fig, 300), width="stretch")
     st.markdown("**By week**")
     st.dataframe(pl.DataFrame([{
         "Week": f"{r['season']} wk{r['week']}", "Bets": r["picks"],
         "W-L-Push": f"{r['wins']}-{r['losses']}-{r['pushes']}", "Pending": r["pending"],
-        "Weekly EV": money(r["ev"]), "Weekly profit": money(r["profit"]),
-        "Lifetime EV": money(r["cum_ev"]), "Lifetime profit": money(r["cum_profit"])}
+        "Staked": f"${r['staked']:,.0f}", "Profit": money(r["profit"]),
+        "ROI": f"{r['roi']:+.1%}" if r["roi"] is not None else "—",
+        "Lifetime profit": money(r["cum_profit"]),
+        "Lifetime ROI": f"{r['cum_roi']:+.1%}" if r["cum_roi"] is not None else "—"}
         for r in run.reverse().iter_rows(named=True)]).to_pandas(), hide_index=True, width="stretch")
     weeks = sp.select("season", "week").unique(maintain_order=True).rows()
     pick = st.selectbox("Bets for week", weeks, format_func=lambda x: f"{x[0]} week {x[1]}", key="tr_week")
@@ -691,11 +700,11 @@ def track_record(led: pl.DataFrame | None) -> None:
     st.dataframe(pl.DataFrame([{
         "Player": f"{r['player_name']} ({r['team']})",
         "Bet": f"{r['side']} {r['line']:g} {STAT_SHORT.get(r['stat'], r['stat'])}",
-        "Best price": f"{r['book']} {_price(r['price'])}", "To win": money(r["to_win"]), "EV": money(r["ev"]),
+        "Best price": f"{r['book']} {_price(r['price'])}", "To win": money(r["to_win"]),
         "Result": f"{r['actual']:g}" if r["actual"] is not None else "—",
         "Outcome": OUTCOME.get(r["status"], r["status"]),
         "Profit": money(r["profit"]) if r["profit"] is not None else "—"} for r in g.iter_rows(named=True)],
-        schema=["Player", "Bet", "Best price", "To win", "EV", "Result", "Outcome", "Profit"]).to_pandas(),
+        schema=["Player", "Bet", "Best price", "To win", "Result", "Outcome", "Profit"]).to_pandas(),
         hide_index=True, width="stretch")
 
 
@@ -811,7 +820,8 @@ def regression_chart(p: pl.DataFrame, stat_choice: str) -> None:
 
 
 def tab_lines() -> None:
-    from src.predict.lines import LEAN_EDGE, STRONG_EDGE, picks
+    from src.eval.market import learned_k
+    from src.predict.lines import LEAN_EV, NEWS_GAP, STRONG_EV, picks
     stems = week_logs()
     if not stems:
         st.info("No projection logs yet. Run `make predict`.")
@@ -828,35 +838,38 @@ def tab_lines() -> None:
             "3. Re-run `make lines` closer to kickoff for sharper lines, then refresh this page.\n\n"
             "Lines are stored locally in `data/raw/odds_props/` and aren't committed to the repo.")
         return
-    top[1].caption(
-        f"DraftKings and FanDuel player props (latest pull before each game) against the context model. "
-        f"**Green rows** are where the model's chance beats the book's by at least {LEAN_EDGE * 100:.0f} pts "
-        f"(Lean) or {STRONG_EDGE * 100:.0f} pts (Strong) and the price still pays. **Amber rows** are role "
-        f"disagreements to check against the news. Click a row to see where its edge comes from.")
-
     led = load_ledger()
+    kinfo = learned_k(led)
+    nb = lines["book"].n_unique()
+    top[1].caption(
+        f"Player props from {nb} books and exchanges (latest pull before each game), valued against the market "
+        f"consensus and the context model. **Green rows** are bets worth at least ${LEAN_EV:g} (Lean) or "
+        f"${STRONG_EV:g} (Strong) per $100 at the best price. **Amber rows** are disagreements too big to trust: "
+        f"check the news. Click a row to see where its edge comes from.")
     strong_banner(led)
     with st.expander("How the edge is calculated"):
+        k_note = (f"learned from {kinfo['bets']:,} settled bets (best fit {kinfo['k_fit']:.2f}, pulled toward "
+                  f"{kinfo['prior']:.2f} so one odd week can't swing it)" if kinfo["bets"] else "a starting value until bets settle")
         st.markdown(
-            "1. **Book chance.** Each prop has an over and an under price. Converting both to probabilities gives "
-            "more than 100%; the extra is the book's cut (the vig). Scaling them to add up to 100% gives the book's "
-            "fair chance.\n"
-            "2. **Model chance.** The context model projects the stat. Its backtest misses at that projection "
-            "level (2019 onward, never seeing the game it predicts) give a full range of outcomes, and from that the "
-            "chance of finishing over or under the line.\n"
-            "3. **Lean adjustment.** Across a whole slate the model leans under on most stats against the books. "
-            "A lean that uniform is an offset, not hundreds of separate edges, so its median for each stat is taken "
-            "out first.\n"
-            "4. **Edge** = model chance − book chance for the side the model favors, using the book with the better "
-            "price. **Value** is the expected profit per $100 at that price if the model's chance is right; "
-            "it includes the vig.\n"
-            "5. **Check news.** When the line and the projection are far apart on a volume or yardage stat (for "
-            "example a line of 27.5 pass attempts against a projection of 15), the book knows something about the "
-            "player's role that the model doesn't. All of that player's props are flagged instead of shown as edges.\n\n"
-            "**Caveats:** the tier cut-offs are judgment calls set on the first week of lines, not fitted; there's "
-            "no history of props to test them against yet. Books are hard to beat, so treat this as research, not "
-            "betting advice. `make score` grades every pick after the games (Live results tab), and that record is "
-            "how to tell whether the edges are real.")
+            "1. **Market chance.** Each book's over and under prices, converted to probabilities, add up to more "
+            "than 100%; the extra is the book's cut (the vig). Scaled to 100%, that's the book's fair chance. The "
+            "**market chance** for a price is the average fair chance of the *other* books at the same line, so a "
+            "book that's out of line with the rest stands out.\n"
+            "2. **Model chance.** The context model projects the stat; its backtest misses at that projection level "
+            "give the chance of finishing over or under the line, after taking out its slate-wide lean.\n"
+            f"3. **Our chance** = market chance + **K** × (model chance − market chance), with **K = {kinfo['k']:.2f}**, "
+            f"{k_note}. K is how much of the model's disagreement to believe. Every settled bet updates it: when the "
+            "model's big disagreements lose, K falls. On week 14, believing the model fully did worse than the "
+            "market alone; a quarter of its disagreement did best.\n"
+            "4. **Edge** = our chance − the price's break-even chance (vig included), at the best price across all "
+            "books. Strong and Lean are bets worth at least "
+            f"${STRONG_EV:g} and ${LEAN_EV:g} per $100. A price can have an edge with no model opinion at all, when "
+            "it beats the other books' consensus: that's line shopping.\n"
+            f"5. **Check news.** Model and market more than {NEWS_GAP * 100:.0f} pts apart, the model at 80%+, or a "
+            "line far from the projection on a volume or yardage stat: the market almost always knows something "
+            "(a role change, an injury). On week 14 these lost badly, so they're flagged instead of bet.\n\n"
+            "**Caveats:** the dollar cut-offs are judgment calls, and K has one week of results behind it. Books are "
+            "hard to beat, so treat this as research, not betting advice. The Track record below is the honest test.")
 
     f1 = st.columns(3)
     f2 = st.columns(3)
@@ -874,15 +887,15 @@ def tab_lines() -> None:
     stat = f2[0].selectbox("Stat", ["All stats"] + stats, key="ln_stat",
                            format_func=lambda s: STAT_LABELS.get(s, s))
     books = sorted(set(lines["book"]))
-    book = f2[1].selectbox("Book", ["Best of both"] + books, key="ln_book",
-                           help="Best of both: for each prop, the book with the better line or price for the side "
-                                "the model favors")
+    book = f2[1].selectbox("Book", ["Best price"] + books, key="ln_book",
+                           help="Best price: for each prop, the book or exchange with the most valuable line and "
+                                "price for the side we favor")
     show = f2[2].selectbox("Show", list(SHOW), key="ln_show")
 
-    if book != "Best of both":
+    if book != "Best price":
         pool = pool.filter(pl.col("book") == book)
     # The lean adjustment is computed over the whole slate (per stat), before team/player filters.
-    allp = picks(lines if book == "Best of both" else lines.filter(pl.col("book") == book))
+    allp = picks(lines if book == "Best price" else lines.filter(pl.col("book") == book), kinfo["k"])
     p = allp.join(pool.select("player_id", "stat").unique(), on=["player_id", "stat"], how="semi")
     if player != "All players":
         p = p.filter(pl.col("player_name") == player)
@@ -894,9 +907,9 @@ def tab_lines() -> None:
 
     k = st.columns(4)
     k[0].metric("Props", f"{sum(counts.values()):,}")
-    k[1].metric("●● Strong", counts.get("Strong", 0), help=f"Edge ≥ {STRONG_EDGE * 100:.0f} pts and the price pays")
-    k[2].metric("● Lean", counts.get("Lean", 0), help=f"Edge ≥ {LEAN_EDGE * 100:.0f} pts and the price pays")
-    k[3].metric("⚠ Check news", counts.get("Check news", 0), help="Book and model disagree about the player's role")
+    k[1].metric("●● Strong", counts.get("Strong", 0), help=f"Worth ≥ ${STRONG_EV:g} per $100 at the best price")
+    k[2].metric("● Lean", counts.get("Lean", 0), help=f"Worth ≥ ${LEAN_EV:g} per $100 at the best price")
+    k[3].metric("⚠ Check news", counts.get("Check news", 0), help="Model and market too far apart to trust: check the news")
 
     if p.is_empty():
         st.info("No props match these filters.")

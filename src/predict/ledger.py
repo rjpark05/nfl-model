@@ -29,7 +29,8 @@ LEDGER = PROCESSED / "pick_ledger.parquet"
 STAKE = 100.0
 SETTLED = ["won", "lost", "push"]
 PICK_COLS = ["player_id", "player_name", "fantasy_pos", "team", "opponent", "stat", "side", "line", "book",
-             "price", "model_proj", "model_p", "book_p", "edge", "ev", "tier", "commence_time"]
+             "price", "model_proj", "model_p", "book_p", "market_p", "p", "k", "edge", "price_edge", "ev", "tier",
+             "commence_time"]
 GRADE_COLS = ["actual", "won", "profit", "status"]
 CLV_COLS = ["pulls", "open_line", "close_line", "open_p", "close_p", "clv_line", "clv_p", "beat_close"]
 KEEP = ["season", "week", *PICK_COLS, "to_win", *GRADE_COLS, *CLV_COLS, "recorded_at", "code_version"]

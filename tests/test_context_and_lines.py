@@ -202,26 +202,43 @@ def _cmp_rows(rows):
     return pl.DataFrame([{**base, **r} for r in rows])
 
 
-def test_picks_side_best_book_ev_and_lean_adjustment():
+def test_picks_blend_market_and_model_with_best_price():
     rows = [  # player A: model likes the over; FanDuel has the better price for it
         dict(player_id="A", player_name="A", stat="receiving_yards", book="DraftKings", line=50.5, over_price=-120,
-             under_price=100, book_p_over=0.53, model_proj=70.0, model_p_over=0.70),
+             under_price=100, book_p_over=0.53, model_proj=60.0, model_p_over=0.62),
         dict(player_id="A", player_name="A", stat="receiving_yards", book="FanDuel", line=50.5, over_price=-105,
-             under_price=-115, book_p_over=0.50, model_proj=70.0, model_p_over=0.70),
+             under_price=-115, book_p_over=0.50, model_proj=60.0, model_p_over=0.62),
         # three more players set the slate's median lean for the stat at -0.05
         *[dict(player_id=x, player_name=x, stat="receiving_yards", book="FanDuel", line=40.5, over_price=-110,
                under_price=-110, book_p_over=0.50, model_proj=40.0, model_p_over=0.45) for x in "BCD"],
     ]
-    p = picks(_cmp_rows(rows))
+    p = picks(_cmp_rows(rows), k=0.25)
     a = p.filter(pl.col("player_id") == "A").row(0, named=True)
     assert a["side"] == "Over" and a["book"] == "FanDuel" and a["n_books"] == 2
-    assert abs(a["lean_adj"] - (-0.05)) < 1e-9          # median of 0.17, 0.20, -0.05, -0.05, -0.05
-    assert abs(a["model_p"] - 0.75) < 1e-9 and abs(a["edge"] - 0.25) < 1e-9
-    assert abs(a["ev"] - 100 * (0.75 * 100 / 105 - 0.25)) < 1e-6
+    assert abs(a["lean_adj"] - (-0.05)) < 1e-9          # median of 0.09, 0.12, -0.05, -0.05, -0.05
+    # FanDuel's market chance is the other book's (DraftKings 53%), not its own
+    assert abs(a["market_p"] - 0.53) < 1e-9 and abs(a["model_p"] - 0.67) < 1e-9 and abs(a["edge"] - 0.14) < 1e-9
+    assert abs(a["p"] - (0.53 + 0.25 * 0.14)) < 1e-9
+    assert abs(a["ev"] - 100 * (a["p"] * 100 / 105 - (1 - a["p"]))) < 1e-6
     assert "DraftKings 50.5 (-120)" in a["other_books"]
-    assert a["tier"] == "Strong"                          # 25 pts, under 80%, no role gap (70 / 50.5 < 2)
+    assert a["tier"] == "Strong"                          # about +$10 per $100
     b = p.filter(pl.col("player_id") == "B").row(0, named=True)
     assert b["tier"] == "Pass" and abs(b["edge"]) < 1e-9  # after the adjustment B agrees with the book
+    # a 22-pt model-market gap is too wide to trust
+    rows[1]["model_p_over"] = rows[0]["model_p_over"] = 0.70
+    a = picks(_cmp_rows(rows), k=0.25).filter(pl.col("player_id") == "A").row(0, named=True)
+    assert a["tier"] == "Check news"
+
+
+def test_picks_line_shopping_edge_without_model_opinion():
+    """Model agrees with the market; one book hangs an outlier price. That price is the edge, at K = 0 too."""
+    rows = [dict(player_id="A", player_name="A", stat="receptions", book=bk, line=4.5, over_price=op, under_price=up,
+                 book_p_over=bp, model_proj=4.6, model_p_over=0.5)
+            for bk, op, up, bp in (("DraftKings", -110, -110, 0.5), ("FanDuel", -110, -110, 0.5),
+                                   ("BetMGM", -110, -110, 0.5), ("Novig", 130, -160, 0.414))]
+    a = picks(_cmp_rows(rows), k=0.0).row(0, named=True)
+    assert a["book"] == "Novig" and a["side"] == "Over" and abs(a["market_p"] - 0.5) < 1e-9
+    assert abs(a["ev"] - 15.0) < 1e-6 and a["tier"] == "Strong" and a["price_edge"] > 0.06
 
 
 def test_role_gap_flags_every_prop_of_that_player():
@@ -369,3 +386,22 @@ def test_calibration_and_blend_fit():
     assert fit["model_share"] is None or fit["model_share"] < 0.2        # learns to trust the book
     assert fit["loss_book"] < fit["loss_model"]
     assert market.fit_blend(led.head(100)) is None
+
+
+def test_learned_k_follows_results_and_is_held_by_prior():
+    import numpy as np
+    from src.eval import market
+    rng = np.random.default_rng(3)
+    n = 3000
+    book = rng.uniform(0.4, 0.6, n)
+    model = np.clip(book + rng.normal(0, 0.15, n), 0.05, 0.95)
+
+    def led(truth):
+        won = rng.uniform(size=n) < truth
+        return pl.DataFrame({"model_p": model, "book_p": book, "status": np.where(won, "won", "lost")})
+
+    follow_book = market.learned_k(led(book), prior=0.25)
+    follow_model = market.learned_k(led(model), prior=0.25)
+    assert follow_book["k_fit"] < 0.15 and follow_model["k_fit"] > 0.8
+    assert follow_book["k"] < 0.25 < follow_model["k"] < follow_model["k_fit"]   # pulled toward the prior
+    assert market.learned_k(None)["k"] == 0.25

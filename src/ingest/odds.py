@@ -1,4 +1,4 @@
-"""Sportsbook player props (DraftKings, FanDuel) from The Odds API (https://the-odds-api.com).
+"""Sportsbook and exchange player props (10 books, see BOOKMAKERS) from The Odds API (https://the-odds-api.com).
 
 API key: ODDS_API_KEY if set; otherwise a key cached by an earlier run (see KEY_CACHE); otherwise
 make lines asks for one in the terminal and caches it for a few hours (default 4). The cache lives
@@ -31,7 +31,13 @@ from src.config import RAW
 log = logging.getLogger(__name__)
 
 API = "https://api.the-odds-api.com/v4/sports/americanfootball_nfl"
-BOOKMAKERS = ("draftkings", "fanduel")
+# Up to 10 bookmakers cost the same credits as one region, from any region. Sportsbooks with props on
+# the free plan, two lower-vig books (sharper prices), and two exchanges / prediction markets (no
+# bookmaker margin, priced by other bettors). The spread of prices across them is the market consensus
+# every price is checked against. Override with ODDS_BOOKS=key1,key2,... (each 10 more = another region).
+BOOKMAKERS = tuple(b for b in os.environ.get("ODDS_BOOKS", "").split(",") if b) or (
+    "draftkings", "fanduel", "betmgm", "espnbet", "betrivers", "hardrockbet",
+    "betonlineag", "lowvig", "novig", "kalshi")
 # Odds API market key -> our stat name (src.scoring.STATS)
 MARKETS = {
     "player_pass_yds": "passing_yards",
@@ -193,7 +199,7 @@ def fetch_props(season: int, week: int, games: pl.DataFrame, markets: list[str] 
         if not (lo <= start <= hi) or (home, away) not in wanted or start <= fetched:
             continue
         try:
-            data, usage = _get(key, f"/events/{ev['id']}/odds", regions="us", markets=",".join(markets),
+            data, usage = _get(key, f"/events/{ev['id']}/odds", markets=",".join(markets),
                                bookmakers=",".join(BOOKMAKERS), oddsFormat="american")
         except OutOfCredits as e:
             if not rows:

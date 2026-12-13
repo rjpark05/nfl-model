@@ -105,8 +105,13 @@ def score_props(season: int, week: int, rows: pl.DataFrame, rerecord: bool = Fal
     from src.eval.market import line_history
     from src.ingest.odds import load_pulls
     hist = line_history(load_pulls(season, week))
-    led = ledger.record_week(picks(cmp), actual, final_teams, season, week, code_version(), force=rerecord,
-                             history=hist)
+    # K (how much of the model's disagreement with the market to believe) is re-learned from every bet
+    # settled so far, so each week's losses shape the next picks; picks already locked keep their own K
+    from src.eval.market import learned_k
+    kinfo = learned_k(ledger.load())
+    print(f"K = {kinfo['k']:.3f} (from {kinfo['bets']} settled bets; best fit {kinfo['k_fit']}, prior {kinfo['prior']})")
+    led = ledger.record_week(picks(cmp, kinfo["k"]), actual, final_teams, season, week, code_version(),
+                             force=rerecord, history=hist)
     run = ledger.running(led, "Strong")
     (ROOT / "reports" / "live_props.md").write_text(strong_report(led, run))
     (ROOT / "reports" / "model_check.md").write_text(model_check_report(led))

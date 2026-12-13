@@ -166,3 +166,32 @@ def brier(led: pl.DataFrame) -> dict | None:
 def needed_bets(edge: float = 0.03, sd: float = 0.5) -> int:
     """Rough settled bets needed to tell a win-rate edge of `edge` from zero at about 2 standard errors."""
     return math.ceil((2 * sd / edge) ** 2)
+
+
+# --- learning from settled bets --------------------------------------------------------------------
+K_PRIOR_BETS = 300   # the prior counts as this many bets: early weeks can't swing K far
+
+
+def learned_k(led: pl.DataFrame | None, prior: float | None = None) -> dict:
+    """How much of the model's disagreement with the market to believe, learned from settled bets.
+
+    Our chance = market + K x (model - market). For K from 0 (market only) to 1 (model only), the
+    in-sample log loss over every settled bet; the best K is then pulled toward the prior with
+    K_PRIOR_BETS pseudo-bets, so one odd week can't swing it. Each settled bet, win or loss, moves it:
+    losses where the model disagreed most pull K down. Uses each bet's market chance (consensus) where
+    recorded, else its book's own no-vig chance."""
+    from src.predict.lines import K_PRIOR
+    prior = K_PRIOR if prior is None else prior
+    d = settled(led) if led is not None else pl.DataFrame()
+    if d.is_empty():
+        return {"k": prior, "k_fit": None, "bets": 0, "prior": prior}
+    ref = (pl.coalesce("market_p", "book_p") if "market_p" in d.columns else pl.col("book_p"))
+    d = d.with_columns(ref.alias("_ref"))
+    y, m, b = d["y"].to_numpy(), d["model_p"].to_numpy(), d["_ref"].to_numpy()
+    grid = np.linspace(0, 1, 101)
+    losses = [log_loss(b + g * (m - b), y) for g in grid]
+    k_fit = float(grid[int(np.argmin(losses))])
+    n = d.height
+    k = (n * k_fit + K_PRIOR_BETS * prior) / (n + K_PRIOR_BETS)
+    return {"k": round(k, 3), "k_fit": k_fit, "bets": n, "prior": prior,
+            "loss_market": losses[0], "loss_model": losses[-1], "loss_best": float(min(losses))}

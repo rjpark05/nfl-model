@@ -84,12 +84,20 @@ def score_lines(cmp: pl.DataFrame, actual: pl.DataFrame) -> pl.DataFrame:
 
 
 # ---------------------------------------------------------------- one pick per prop, with a tier
-# Thresholds are judgment calls, not fitted: there's no history of props to tune them on yet, and the
-# model's chances have never been calibrated against books. They're set so Strong is roughly the top
-# 5% of disagreements and Lean the next ~15% (week 14 of 2026, the first pull). make score grades every
-# pick going forward (Live results), which is how they get checked.
-STRONG_EDGE, LEAN_EDGE = 0.20, 0.12
-NEWS_P = 0.80   # model this sure against a book line usually means news it hasn't seen
+# How a pick is valued (see picks()):
+#   market chance  the other books' average no-vig chance at the same line (the consensus)
+#   model chance   the context model's chance, after taking out its slate-wide lean
+#   our chance     market + K x (model - market). K is how much of the model's disagreement to believe,
+#                  learned from settled bets (src.eval.market.learned_k): every loss feeds back into it.
+#                  On 2026 week 14's first 345 settled bets the best K was 0.25; trusting the model
+#                  fully (K = 1) did worse than the market alone.
+#   ev             profit per $100 at the book's actual price if "our chance" is right (vig included)
+# A book whose price beats the consensus shows positive EV even when the model agrees with the market:
+# that's line shopping, the most reliable edge there is.
+K_PRIOR = 0.25
+STRONG_EV, LEAN_EV = 4.0, 1.5   # $ per $100 at our chance; judgment calls, checked by the ledger
+NEWS_P = 0.80        # model this sure against a book line usually means news it hasn't seen
+NEWS_GAP = 0.20      # nor does a model-market gap this wide: on week 14 these went 16-25 (-$1,000)
 TIER_ORDER = ["Strong", "Lean", "Check news", "Pass"]
 # Role check: when the book's line and the model's projection are this far apart on a volume or
 # yardage stat, they disagree about the player's role (new starter, demotion, injury), not about a
@@ -113,51 +121,72 @@ def payout(price: pl.Expr) -> pl.Expr:
     return pl.when(price > 0).then(price / 100).otherwise(100 / -price)
 
 
-def picks(cmp: pl.DataFrame) -> pl.DataFrame:
-    """One row per (player, stat): the side the model favors and the best book for it.
+def picks(cmp: pl.DataFrame, k: float = K_PRIOR) -> pl.DataFrame:
+    """One row per (player, stat): the side the model favors and the best price for it.
 
     lean_adj  the model's median (model P(over) - book P(over)) for that stat across the slate. The
               model leans under on most stats against the books; a lean that uniform is an offset,
               not hundreds of separate edges, so it's taken out first.
     side      Over / Under: where the adjusted model chance beats the books' average no-vig chance
-    model_p   adjusted model chance of that side;  book_p: that book's no-vig chance of it
-    edge      model_p - book_p (percentage points; >= 0 at the books' average)
-    ev        expected profit per $100 at the book's actual price if model_p is right (vig included)
-    news      the player has a role gap on any prop (see ROLE_GAP), or model_p >= 80%
-    tier      Check news (news), Strong (edge >= 20 pts, ev > 0), Lean (>= 12 pts, ev > 0), Pass
+    model_p   adjusted model chance of that side;  book_p: the chosen book's own no-vig chance of it
+    market_p  consensus no-vig chance of that side at the chosen line: the other books quoting the
+              same line (the book's own when nobody else does)
+    p         our chance: market_p + k x (model_p - market_p)
+    edge      model_p - market_p: how far the model disagrees with the market
+    price_edge market_p - the price's break-even chance: how much the price beats the consensus
+    ev        expected profit per $100 at the price if p is right (vig included)
+    news      the player has a role gap on any prop, model_p >= NEWS_P, or edge >= NEWS_GAP
+    tier      Check news (news), Strong (ev >= STRONG_EV), Lean (ev >= LEAN_EV), Pass
     """
+    cols = ("side", "model_p", "book_p", "market_p", "p", "k", "price", "edge", "price_edge", "ev", "tier",
+            "n_books", "other_books")
     if cmp.is_empty():
-        return cmp.with_columns(*(pl.lit(None).alias(c) for c in
-                                  ("side", "model_p", "book_p", "price", "ev", "tier", "n_books", "other_books")))
+        return cmp.with_columns(*(pl.lit(None).alias(c) for c in cols))
     key = ["player_id", "stat"]
-    d = cmp.filter(pl.col("model_p_over").is_not_null()).with_columns(
+    at_line = ["player_id", "stat", "line"]
+    d = cmp.filter(pl.col("model_p_over").is_not_null() & pl.col("book_p_over").is_not_null()).with_columns(
         pl.col("book_p_over").mean().over(key).alias("_cons"),
-        (pl.col("model_p_over") - pl.col("book_p_over")).median().over("stat").alias("lean_adj"))
-    d = d.with_columns((pl.col("model_p_over") - pl.col("lean_adj")).clip(0.01, 0.99).alias("model_p_over_adj"))
+        (pl.col("model_p_over") - pl.col("book_p_over")).median().over("stat").alias("lean_adj"),
+        pl.col("book_p_over").sum().over(at_line).alias("_sum"), pl.len().over(at_line).alias("_n"))
+    d = d.with_columns(
+        (pl.col("model_p_over") - pl.col("lean_adj")).clip(0.01, 0.99).alias("model_p_over_adj"),
+        # leave this book out of its own consensus, so an outlier price stands out
+        pl.when(pl.col("_n") > 1).then((pl.col("_sum") - pl.col("book_p_over")) / (pl.col("_n") - 1))
+        .otherwise(pl.col("book_p_over")).alias("market_p_over"))
     d = d.with_columns(pl.when(pl.col("model_p_over_adj") >= pl.col("_cons")).then(pl.lit("Over"))
                        .otherwise(pl.lit("Under")).alias("side"))
     over = pl.col("side") == "Over"
+
+    def side(c):
+        return pl.when(over).then(pl.col(c)).otherwise(1 - pl.col(c))
+
     d = d.with_columns(
-        pl.when(over).then(pl.col("model_p_over_adj")).otherwise(1 - pl.col("model_p_over_adj")).alias("model_p"),
-        pl.when(over).then(pl.col("book_p_over")).otherwise(1 - pl.col("book_p_over")).alias("book_p"),
+        side("model_p_over_adj").alias("model_p"), side("book_p_over").alias("book_p"),
+        side("market_p_over").alias("market_p"),
         pl.when(over).then(pl.col("over_price")).otherwise(pl.col("under_price")).alias("price"),
     ).filter(pl.col("price").is_not_null())
-    d = d.with_columns((pl.col("model_p") - pl.col("book_p")).alias("edge"),
-                       (100 * (pl.col("model_p") * payout(pl.col("price")) - (1 - pl.col("model_p")))).alias("ev"),
-                       (pl.col("book") + " " + pl.col("line").cast(pl.Utf8) + " ("
-                        + pl.when(pl.col("price") > 0).then(pl.lit("+")).otherwise(pl.lit(""))
-                        + pl.col("price").cast(pl.Utf8) + ")").alias("_desc"))
+    d = d.with_columns(
+        pl.lit(float(k)).alias("k"),
+        (pl.col("market_p") + k * (pl.col("model_p") - pl.col("market_p"))).alias("p"),
+        (pl.col("model_p") - pl.col("market_p")).alias("edge"),
+        (pl.col("market_p") - implied(pl.col("price"))).alias("price_edge"),
+    ).with_columns(
+        (100 * (pl.col("p") * payout(pl.col("price")) - (1 - pl.col("p")))).alias("ev"),
+        (pl.col("book") + " " + pl.col("line").cast(pl.Utf8) + " ("
+         + pl.when(pl.col("price") > 0).then(pl.lit("+")).otherwise(pl.lit(""))
+         + pl.col("price").cast(pl.Utf8) + ")").alias("_desc"))
     best = d.sort(["ev", "book"], descending=[True, False]).group_by(key, maintain_order=True).agg(
         pl.all().first(), pl.col("_desc").slice(1).str.join(", ").alias("other_books"), pl.len().alias("n_books"))
     best = best.with_columns(role_gap().alias("role_gap")).with_columns(
-        (pl.col("role_gap").any().over("player_id") | (pl.col("model_p") >= NEWS_P)).alias("news"))
+        (pl.col("role_gap").any().over("player_id") | (pl.col("model_p") >= NEWS_P)
+         | (pl.col("edge") >= NEWS_GAP)).alias("news"))
     tier = (pl.when(pl.col("news")).then(pl.lit("Check news"))
-            .when((pl.col("edge") >= STRONG_EDGE) & (pl.col("ev") > 0)).then(pl.lit("Strong"))
-            .when((pl.col("edge") >= LEAN_EDGE) & (pl.col("ev") > 0)).then(pl.lit("Lean"))
+            .when(pl.col("ev") >= STRONG_EV).then(pl.lit("Strong"))
+            .when(pl.col("ev") >= LEAN_EV).then(pl.lit("Lean"))
             .otherwise(pl.lit("Pass")))
     return (best.with_columns(tier.alias("tier"))
             .with_columns(pl.col("tier").replace_strict({t: i for i, t in enumerate(TIER_ORDER)}).alias("_t"))
-            .sort(["_t", "ev"], descending=[False, True]).drop("_t", "_cons", "_desc"))
+            .sort(["_t", "ev"], descending=[False, True]).drop("_t", "_cons", "_desc", "_sum", "_n"))
 
 
 def score_picks(pk: pl.DataFrame, actual: pl.DataFrame) -> pl.DataFrame:

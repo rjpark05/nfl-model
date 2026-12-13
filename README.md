@@ -47,7 +47,7 @@ in the terminal. If port 8501 is busy, add `--server.port 8502`.
 |---|---|---|
 | Fantasy rankings | The week's rankings by position (or FLEX): projected points with a floor-to-ceiling range, projected volume, last-5 volume trend, matchup, Vegas implied total and spread, injury status, and the FantasyPros expert rank. Players ruled Out are left out and listed separately. | `predictions/` (committed) |
 | Player outlook | One player's projection for the week: stat line, floor and ceiling, matchup and game setting, teammates out, his last 5 games next to this week's projection, and a "why" chart of what moved his projected volume. Sportsbook props too, if archived. | `predictions/` (committed) |
-| Sportsbook lines | DraftKings and FanDuel player props next to the model: line, no-vig probability of the over, model projection, model probability, edge. | `make lines` with an Odds API key (local only) |
+| Sportsbook lines | Player props from 10 books and exchanges, valued against the market consensus and the model: market chance, model chance, our blended chance, edge at the best price. | `make lines` with an Odds API key (local only) |
 | Model evaluation | Context model vs the averages: holdout results with confidence intervals, by season and position, by situation, calibration, what drives the projections, per-stat bias. | `reports/data/` (committed) |
 | Live results | How logged projections did once the games were played, rankings vs FantasyPros experts, and graded sportsbook lines. | `make score` |
 | Player history | One player's projected vs. actual points, game by game, since 2019. | the full local backtest (`make backfill`, then `make backtest`) |
@@ -63,7 +63,7 @@ make predict          # Thu before TNF: refresh data, log this week's projection
 git add predictions && git commit -m "Week N projections"   # timestamps the log
 
 make predict-refresh  # Sat/Sun, after the final injury report: re-project games that haven't started
-make lines            # optional: archive DraftKings/FanDuel props for the comparison (asks for an Odds API key)
+make lines            # optional: archive player props from 10 books for the comparison (asks for an Odds API key)
 git add predictions && git commit -m "Week N refresh"
 ```
 
@@ -116,9 +116,12 @@ ceiling (10th/90th percentile) come from the model's own out-of-sample misses (`
 
 ## Sportsbook comparison (optional)
 
-The Sportsbook lines tab compares the model with DraftKings and FanDuel player props: passing yards,
-TDs and attempts; rushing yards and attempts; receptions and receiving yards. Props come from
-[The Odds API](https://the-odds-api.com).
+The Sportsbook lines tab values player props (passing yards, TDs and attempts; rushing yards and
+attempts; receptions and receiving yards) from [The Odds API](https://the-odds-api.com), across 10
+books: DraftKings, FanDuel, BetMGM, ESPN Bet, BetRivers, Hard Rock, BetOnline, LowVig, and the Novig and
+Kalshi exchanges. Up to 10 books cost the same credits as one, so every pull takes all of them
+(`ODDS_BOOKS=key1,key2,...` overrides; the docs don't say which exchanges carry player props, so some
+may come back empty).
 
 1. Get a free key there. The free plan has 500 credits a month; one full-week pull costs about 112.
 2. `make lines` before the games. If `ODDS_API_KEY` isn't set and no key is cached, it asks for the key
@@ -129,21 +132,33 @@ TDs and attempts; rushing yards and attempts; receptions and receiving yards. Pr
 3. Run `make lines` again closer to kickoff for sharper lines; the latest pull
    before each game is the one compared and graded.
 
-**Reading the tab.** Filter by team, position, player, stat, book and tier. Each prop shows the side the
-model favors at the better of the two books. Rows are grouped and colored by tier:
+**How a prop is valued** (`picks()` in `src/predict/lines.py`):
+
+1. *Market chance:* the other books' average no-vig chance at the same line. A book out of line with
+   the rest stands out against it.
+2. *Model chance:* the context model's chance from its own past misses, minus its slate-wide lean.
+3. *Our chance* = market + **K** x (model - market). K is how much of the model's disagreement to
+   believe. `make score` re-learns it from every settled bet (`learned_k` in `src/eval/market.py`), pulled
+   toward 0.25 so one odd week can't swing it: when the model's big disagreements lose, K falls. On 2026
+   week 14's first 345 settled bets, trusting the model fully did worse than the market alone, and
+   K = 0.26 did best.
+4. *Edge and EV* at the best price across all books, vig included. A price that beats the consensus
+   has an edge even when the model has no opinion: that's line shopping.
 
 | Tier | Rule | Color |
 |---|---|---|
-| ●● Strong | model chance − book chance ≥ 20 pts, and the price still pays | green |
-| ● Lean | ≥ 12 pts, and the price still pays | light green |
-| ⚠ Check news | the line and the projection disagree about the player's role (e.g. 27.5 pass attempts vs a projection of 15), or the model is ≥ 80% sure | amber |
+| ●● Strong | worth ≥ $4 per $100 at our chance | green |
+| ● Lean | worth ≥ $1.50 per $100 | light green |
+| ⚠ Check news | model and market more than 20 pts apart, the model ≥ 80% sure, or the line and the projection disagree about the player's role (e.g. 27.5 pass attempts vs a projection of 15) | amber |
 | Pass | everything else | none |
 
-Click a row to see where its edge comes from: the book's no-vig chance, the model's chance from its own past
-misses, the line drawn against the model's range of outcomes and the player's last 5 games, and the
-context behind the projection. Before comparing, the model's average lean on each stat across the slate is
-taken out (it leans under on most stats against the books; a lean that uniform is an offset, not hundreds
-of separate edges). The cut-offs are judgment calls set on the first week of lines, not fitted. Research, not betting advice.
+Check news exists because the biggest disagreements are mostly the model missing news: on week 14, the
+bets where the model and the books were 20+ pts apart went 16-25. The dollar cut-offs are judgment calls.
+Research, not betting advice.
+
+Filter by team, position, player, stat, book and tier. Click a row to see the market, model and blended
+chances, the line drawn against the model's range of outcomes and the player's last 5 games, and the
+context behind the projection.
 
 Below the picks, a scatter of model projection against the book's line for one stat, with a least-squares
 fit (slope, intercept, R²), shows where the model and the books agree and where they part ways.
@@ -154,7 +169,7 @@ Run it as often as you like during the week: a pick locks when its game kicks of
 model refreshes or cut-off changes don't touch it), unplayed games show as pending, and a player who
 doesn't play voids the bet. `make score RERECORD=1` rebuilds a week's picks from scratch.
 
-The Strong picks are tracked as single $100 bets at the best price between the two books, in the tab's
+The Strong picks are tracked as single $100 bets at the best price across the books, in the tab's
 Track record section and in `reports/live_props.md`: each bet's price, what it pays if it hits, its EV
 (model chance x payout - chance of losing x $100), the result and the profit, plus **weekly EV** (the
 week's bets added up) and **lifetime EV** (the running total) next to actual profit. Profit that keeps
