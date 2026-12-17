@@ -176,21 +176,34 @@ def odds_dir(season: int, week: int) -> Path:
     return RAW / "odds_props" / f"season={season}" / f"week={week:02d}"
 
 
+def team_names(rows, teams: set[str]) -> dict[str, str]:
+    """Full team name -> abbreviation. Some names carry more than one abbreviation (the Rams are both
+    LA and LAR in the teams table); prefer the one the schedule uses, so those games aren't dropped."""
+    names: dict[str, str] = {}
+    for name, abbr in rows:
+        if name not in names or (abbr in teams and names[name] not in teams):
+            names[name] = abbr
+    return names
+
+
 def fetch_props(season: int, week: int, games: pl.DataFrame, markets: list[str] | None = None) -> tuple[Path | None, dict]:
     """Pull props for the week's games that haven't started. games: team_game rows for the week
     (home team rows: team, opponent, kickoff_utc). Returns (archived file, API usage headers)."""
     markets = markets or list(MARKETS)
     from src.features.data import query
-    names = dict(query("select team_name, team_abbr from raw_teams").iter_rows())
-    key, events, usage = _events()
     wanted = {(r["team"], r["opponent"]) for r in games.iter_rows(named=True)}
+    names = team_names(query("select team_name, team_abbr from raw_teams").iter_rows(), {t for g in wanted for t in g})
+    key, events, usage = _events()
     lo, hi = games["kickoff_utc"].min() - dt.timedelta(days=1), games["kickoff_utc"].max() + dt.timedelta(days=1)
     rows = []
     fetched = dt.datetime.now(dt.timezone.utc)
     for ev in events:
         start = dt.datetime.fromisoformat(ev["commence_time"].replace("Z", "+00:00"))
         home, away = names.get(ev["home_team"]), names.get(ev["away_team"])
-        if not (lo <= start <= hi) or (home, away) not in wanted or start <= fetched:
+        if not (lo <= start <= hi) or start <= fetched:
+            continue
+        if (home, away) not in wanted:
+            log.warning("skipping %s @ %s: no matching game on this week's schedule", ev["away_team"], ev["home_team"])
             continue
         try:
             data, usage = _get(key, f"/events/{ev['id']}/odds", markets=",".join(markets),

@@ -414,3 +414,11 @@ def test_learned_k_follows_results_and_is_held_by_prior():
     assert follow_book["k_fit"] < 0.15 and follow_model["k_fit"] > 0.8
     assert follow_book["k"] < 0.25 < follow_model["k"] < follow_model["k_fit"]   # pulled toward the prior
     assert market.learned_k(None)["k"] == 0.25
+
+
+def test_team_names_prefer_the_schedule_abbreviation():
+    from src.ingest.odds import team_names
+    rows = [("Los Angeles Rams", "LA"), ("Los Angeles Rams", "LAR"), ("San Francisco 49ers", "SF")]
+    assert team_names(rows, {"SF", "LA"}) == {"Los Angeles Rams": "LA", "San Francisco 49ers": "SF"}
+    assert team_names(rows[::-1], {"SF", "LA"})["Los Angeles Rams"] == "LA"
+    assert team_names(rows, {"SF", "LAR"})["Los Angeles Rams"] == "LAR"
